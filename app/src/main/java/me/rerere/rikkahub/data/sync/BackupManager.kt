@@ -148,7 +148,9 @@ class BackupManager(
                         DatabaseBackup.normalize(context, stagedDatabase)
                         // 显式升级 + 结构对齐：恢复不再依赖 Room 的迁移容器，
                         // 任意旧版本备份（v1 起）都能升到当前结构
-                        DatabaseBackup.upgradeToCurrent(context, stagedDatabase, json)
+                        val files = File(payload, "files")
+                        val attachments = if (files.isDirectory) RestoredAttachmentUrls(files, context.filesDir) else null
+                        DatabaseBackup.upgradeToCurrent(context, stagedDatabase, json, attachments)
                         val room = openStagedDatabase(context, stagedDatabase)
                         try {
                             DatabaseBackup.checkpoint(room.openHelper.writableDatabase)

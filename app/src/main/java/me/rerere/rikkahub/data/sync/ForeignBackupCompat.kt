@@ -5,6 +5,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import me.rerere.ai.ui.UIMessage
@@ -12,6 +13,7 @@ import me.rerere.ai.ui.UIMessageAnnotation
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.asr.ASRProviderSetting
 import me.rerere.tts.provider.TTSProviderSetting
+import me.rerere.rikkahub.data.model.mapLocalFileUrls
 
 /**
  * 导入别的发行版导出的备份（例如上游 rikkahub）时，把本地读不懂的 JSON 片段丢掉。
@@ -84,10 +86,10 @@ internal object ForeignBackupCompat {
      * 上游写进消息里的 Notice 之类部件本地没有对应类型，留着会让整条消息（乃至整个会话）
      * 反序列化失败，所以按部件粒度丢。
      */
-    fun sanitizeMessagesJson(encoded: String, json: Json): String? {
+    fun sanitizeMessagesJson(encoded: String, json: Json, attachments: RestoredAttachmentUrls? = null): String? {
         return runCatching {
             val messages = json.parseToJsonElement(encoded).jsonArray
-            val sanitized = sanitizeMessages(json, messages)
+            val sanitized = sanitizeMessages(json, messages, attachments)
             if (sanitized == messages) null else json.encodeToString(JsonArray.serializer(), JsonArray(sanitized))
         }.onFailure {
             Log.e(TAG, "清理消息部件失败，保持原样", it)
@@ -110,16 +112,16 @@ internal object ForeignBackupCompat {
         }
     }
 
-    private fun sanitizeMessages(json: Json, messages: JsonArray): JsonArray {
-        val sanitized = messages.map { sanitizeMessage(json, it) }
+    private fun sanitizeMessages(json: Json, messages: JsonArray, attachments: RestoredAttachmentUrls? = null): JsonArray {
+        val sanitized = messages.map { sanitizeMessage(json, it, attachments) }
         return if (sanitized == messages.toList()) messages else JsonArray(sanitized)
     }
 
-    private fun sanitizeMessage(json: Json, element: JsonElement): JsonElement {
+    private fun sanitizeMessage(json: Json, element: JsonElement, attachments: RestoredAttachmentUrls?): JsonElement {
         val message = element as? JsonObject ?: return element
         val parts = message["parts"] as? JsonArray
         val annotations = message["annotations"] as? JsonArray
-        val nextParts = parts?.let { sanitizeParts(json, it) }
+        val nextParts = parts?.let { sanitizeParts(json, it, attachments) }
         val nextAnnotations = annotations?.let { sanitizeAnnotations(json, it) }
         if (nextParts == parts && nextAnnotations == annotations) return element
         return JsonObject(
@@ -132,15 +134,27 @@ internal object ForeignBackupCompat {
     }
 
     /** 工具部件的 output 也是一层部件列表，先递归清理它，再判断整个部件读不读得懂。 */
-    private fun sanitizeParts(json: Json, parts: JsonArray): JsonArray {
+    private fun sanitizeParts(json: Json, parts: JsonArray, attachments: RestoredAttachmentUrls?): JsonArray {
         val rewritten = parts.map { element ->
             val part = element as? JsonObject ?: return@map element
             val output = part["output"] as? JsonArray ?: return@map element
-            val next = sanitizeParts(json, output)
+            val next = sanitizeParts(json, output, attachments.takeIf { part["type"] == JsonPrimitive("tool") })
             if (next == output) element else JsonObject(part + ("output" to next))
         }
-        val kept = rewritten.filter { element ->
-            runCatching { json.decodeFromJsonElement(UIMessagePart.serializer(), element) }.isSuccess
+        val kept = rewritten.mapNotNull { element ->
+            val decoded = runCatching { json.decodeFromJsonElement(UIMessagePart.serializer(), element) }
+                .getOrNull() ?: return@mapNotNull null
+            // Tool outputs were visited above. Patch only the URL to preserve unknown backup fields.
+            if (attachments == null || decoded is UIMessagePart.Tool || element !is JsonObject || "url" !in element) {
+                return@mapNotNull element
+            }
+            var result = element
+            decoded.mapLocalFileUrls { original ->
+                val mapped = attachments.remap(original)
+                if (mapped != original) result = JsonObject(element + ("url" to JsonPrimitive(mapped)))
+                mapped
+            }
+            result
         }
         return if (kept == parts.toList()) parts else JsonArray(kept)
     }

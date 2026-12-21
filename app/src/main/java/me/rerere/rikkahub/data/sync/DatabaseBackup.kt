@@ -47,7 +47,9 @@ internal object DatabaseBackup {
      * 「备份库能不能变成当前结构」，所以这里显式跑迁移链（覆盖 v1 → 当前版本），再把结构对齐到
      * AppDatabaseSchema，最后删掉 room_master_table，让 Room 按当前 schema 校验并重写 identity hash。
      */
-    fun upgradeToCurrent(context: Context, databaseFile: File, json: Json) {
+    fun upgradeToCurrent(
+        context: Context, databaseFile: File, json: Json, attachments: RestoredAttachmentUrls? = null,
+    ) {
         val target = AppDatabaseSchema.VERSION
         open(context, databaseFile, SQLiteDatabase.OPEN_READWRITE) { database ->
             val from = database.version
@@ -68,7 +70,7 @@ internal object DatabaseBackup {
                 }
             }
             DatabaseSchemaReconciler.reconcile(database)
-            dropUnreadableMessages(database, json)
+            prepareMessages(database, json, attachments)
             database.version = target
             database.execSQL("DROP TABLE IF EXISTS room_master_table")
             checkpoint(database)
@@ -76,35 +78,36 @@ internal object DatabaseBackup {
         removeSidecars(databaseFile)
     }
 
-    /**
-     * 把消息里本地读不懂的部件丢掉。
-     *
-     * 上游写进消息的部件类型（例如 Notice）本地没有对应实现，留着会让该会话每次打开都反序列化
-     * 失败——整个会话从列表里消失。这里在交给 Room 之前按行重写一次，读得懂的部件原样保留，
-     * 只有确实改过内容的行才会被 UPDATE。
-     */
-    private fun dropUnreadableMessages(database: SupportSQLiteDatabase, json: Json) {
+    /** Sanitize and remap in the same pass, before publishing the staged database. */
+    private fun prepareMessages(database: SupportSQLiteDatabase, json: Json, attachments: RestoredAttachmentUrls?) {
         if (!tableExists(database, "message_node")) return
-        val updates = mutableListOf<Pair<String, String>>()
-        database.query("SELECT id, messages FROM message_node").use { cursor ->
-            while (cursor.moveToNext()) {
-                val id = cursor.getString(0) ?: continue
-                val messages = cursor.getString(1) ?: continue
-                val sanitized = ForeignBackupCompat.sanitizeMessagesJson(messages, json) ?: continue
-                updates.add(id to sanitized)
+        var after: Long? = null
+        while (true) {
+            val updates = mutableListOf<Pair<Long, String>>()
+            val previous = after
+            val where = if (previous == null) "" else "WHERE rowid > ?"
+            val args = if (previous == null) emptyArray<Any>() else arrayOf<Any>(previous)
+            database.query("SELECT rowid, messages FROM message_node $where ORDER BY rowid LIMIT 64", args).use { cursor ->
+                while (cursor.moveToNext()) {
+                    val row = cursor.getLong(0)
+                    after = row
+                    val messages = cursor.getString(1) ?: continue
+                    val sanitized = ForeignBackupCompat.sanitizeMessagesJson(messages, json, attachments) ?: continue
+                    updates.add(row to sanitized)
+                }
+            }
+            if (after == previous) return
+            if (updates.isEmpty()) continue
+            database.beginTransaction()
+            try {
+                for ((row, messages) in updates) {
+                    database.execSQL("UPDATE message_node SET messages = ? WHERE rowid = ?", arrayOf(messages, row))
+                }
+                database.setTransactionSuccessful()
+            } finally {
+                database.endTransaction()
             }
         }
-        if (updates.isEmpty()) return
-        database.beginTransaction()
-        try {
-            for ((id, messages) in updates) {
-                database.execSQL("UPDATE message_node SET messages = ? WHERE id = ?", arrayOf(messages, id))
-            }
-            database.setTransactionSuccessful()
-        } finally {
-            database.endTransaction()
-        }
-        Log.w(TAG, "清理了 ${updates.size} 条消息里本地不支持的内容")
     }
 
     private fun tableExists(database: SupportSQLiteDatabase, name: String): Boolean =
