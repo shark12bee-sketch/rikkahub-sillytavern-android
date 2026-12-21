@@ -27,13 +27,13 @@ jobs:
       - run: chmod +x gradlew
       - name: Build trial APK
         run: |
-          ./gradlew :app:assembleDebug -x :web:buildWebUi --stacktrace
+          ./gradlew :app:testDebugUnitTest --tests me.rerere.rikkahub.data.sync.RestoredAttachmentUrlsTest :app:assembleDebug -x :web:buildWebUi --stacktrace
           mkdir -p trial-apk
-          cp app/build/outputs/apk/debug/app-debug.apk trial-apk/huadeng-3.4.0-preset-groups-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk trial-apk/huadeng-3.4.0-attachment-restore-debug.apk
           sha256sum trial-apk/*.apk > trial-apk/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: huadeng-preset-groups-debug
+          name: huadeng-attachment-restore-debug
           path: trial-apk/
           if-no-files-found: error
