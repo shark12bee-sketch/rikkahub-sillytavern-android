@@ -101,7 +101,7 @@ internal object DatabaseBackup {
             database.beginTransaction()
             try {
                 for ((row, messages) in updates) {
-                    database.execSQL("UPDATE message_node SET messages = ? WHERE rowid = ?", arrayOf(messages, row))
+                    database.execSQL("UPDATE message_node SET messages = ? WHERE rowid = ?", arrayOf<Any>(messages, row))
                 }
                 database.setTransactionSuccessful()
             } finally {
