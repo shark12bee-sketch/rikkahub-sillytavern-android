@@ -10,6 +10,7 @@ import kotlin.uuid.Uuid
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.globalRegexScripts
 import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.RegexGroupSource
 import me.rerere.rikkahub.data.st.runtime.enabledPresetGroups
 import me.rerere.rikkahub.data.st.script.enabledPresetGroupsCompat
 
@@ -24,6 +25,9 @@ fun mergeActiveRegexScripts(
         enabledPresetGroups(assistant, settings, extraModeInjectionIds) +
         presetGroupsFromModeInjections(settings, assistant, extraModeInjectionIds)
     val presetScriptsByGroup = LinkedHashMap<String, List<RegexScript>>()
+    // StImportCompat stores an editable copy with fresh IDs. A disabled group
+    // must still shadow its original scripts in the archived preset.
+    val imported = settings.regexGroups.filter { it.source == RegexGroupSource.PRESET }.map { it.name }.toSet()
     for (group in activeGroups) {
         val rawPreset = when (val el = settings.huadengSettings.tavernPresets[group]) {
             is JsonPrimitive -> el.contentOrNull
@@ -33,7 +37,7 @@ fun mergeActiveRegexScripts(
         val scripts = if (rawPreset.isNullOrBlank()) {
             emptyList()
         } else {
-            parsePresetRegexScripts(rawPreset, group)
+            parsePresetRegexScripts(rawPreset, group, skipImported = group in imported)
         }
         if (scripts.isNotEmpty()) {
             presetScriptsByGroup[group] = scripts
@@ -42,7 +46,9 @@ fun mergeActiveRegexScripts(
     val flatPresetScripts = presetScriptsByGroup.values.flatten()
     return mergeRegexScripts(
         global = global ?: settings.globalRegexScripts(),
-        card = parseCardRegexScripts(cardExtensionsObject(assistant)),
+        card = if (assistant?.regexesEnabled == true) {
+            parseCardRegexScripts(cardExtensionsObject(assistant), skipImported = true)
+        } else emptyList(),
         preset = flatPresetScripts,
         presetByGroup = presetScriptsByGroup,
     )
@@ -119,22 +125,31 @@ fun cardExtensionsObject(assistant: Assistant?): JsonObject? {
 }
 
 // 预设内嵌正则：解析后打上 sourcePresetGroup 标记
-fun parsePresetRegexScripts(rawPreset: String, group: String): List<RegexScript> {
+fun parsePresetRegexScripts(rawPreset: String, group: String, skipImported: Boolean = false): List<RegexScript> {
     val root = runCatching {
         (Json.parseToJsonElement(rawPreset) as? JsonObject)
             ?.get("extensions") as? JsonObject
     }.getOrNull() ?: return emptyList()
-    return parseCardRegexScripts(root)
+    return parseCardRegexScripts(root, skipImported)
         .map { it.copy(sourcePresetGroup = group) }
 }
 
 // 宽容解析角色卡 data.extensions.regex_scripts（id 数字、placement 单值、布尔 0/1 等历史形态）
-fun parseCardRegexScripts(extensionsObj: JsonObject?): List<RegexScript> {
+fun parseCardRegexScripts(extensionsObj: JsonObject?, skipImported: Boolean = false): List<RegexScript> {
     val raw = extensionsObj?.get("regex_scripts")
         ?: extensionsObj?.get("regexScripts")
         ?: return emptyList()
     val arr = raw as? JsonArray ?: return emptyList()
-    return arr.mapNotNull { parseRegexScript(it) }
+    // AssistantImporter copies standard regex_scripts to assistant.regexes.
+    // Replaying the snapshot would resurrect deleted/edited rules. Keep ST-only
+    // variants which the native importer does not map (snake-case keys, etc.).
+    val hasNativeCopy = skipImported && extensionsObj?.containsKey("regex_scripts") == true
+    return arr.mapNotNull { element ->
+        val obj = element as? JsonObject ?: return@mapNotNull null
+        if (hasNativeCopy && (obj["scriptName"] as? JsonPrimitive)?.contentOrNull != null &&
+            !(obj["findRegex"] as? JsonPrimitive)?.contentOrNull.isNullOrBlank()
+        ) null else parseRegexScript(obj)
+    }
         .map { if (it.id.isBlank()) it.copy(id = Uuid.random().toString()) else it }
         .filter { it.findRegex.isNotBlank() }
 }

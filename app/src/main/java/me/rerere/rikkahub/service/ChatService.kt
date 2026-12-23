@@ -117,10 +117,10 @@ import me.rerere.rikkahub.data.ai.transformers.OcrTransformer
 import me.rerere.rikkahub.data.ai.transformers.PlaceholderTransformer
 import me.rerere.rikkahub.data.ai.transformers.InputMessageTransformer
 import me.rerere.rikkahub.data.ai.transformers.PromptInjectionTransformer
-import me.rerere.rikkahub.data.ai.transformers.RegexOutputTransformer
 import me.rerere.rikkahub.data.ai.transformers.TemplateTransformer
 import me.rerere.rikkahub.data.ai.transformers.OutputTagCleanupTransformer
 import me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer
+import me.rerere.rikkahub.data.ai.transformers.forPromptRegexes
 import me.rerere.rikkahub.data.ai.transformers.TimeReminderTransformer
 import me.rerere.rikkahub.data.ai.transformers.WorkspaceReminderTransformer
 import me.rerere.rikkahub.data.ai.transformers.AuthorsNoteTransformer
@@ -129,7 +129,6 @@ import me.rerere.rikkahub.data.ai.transformers.PreRequestMcpHookTransformer
 import me.rerere.rikkahub.data.ai.transformers.SkillAutoTriggerTransformer
 import me.rerere.rikkahub.data.datastore.SettingsStore
 import me.rerere.rikkahub.data.datastore.Settings
-import me.rerere.rikkahub.data.datastore.allRegexesOf
 import me.rerere.rikkahub.data.datastore.findModelById
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.datastore.getAssistantById
@@ -139,7 +138,6 @@ import me.rerere.rikkahub.data.memory.CrossWindowMemoryStore
 import me.rerere.rikkahub.data.model.Conversation
 import me.rerere.rikkahub.data.model.toMergedMessageNode
 import me.rerere.rikkahub.data.model.Assistant
-import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.MessageNode
 import me.rerere.rikkahub.data.model.bindConfig
 import me.rerere.rikkahub.data.model.fillModelSnapshots
@@ -147,10 +145,6 @@ import me.rerere.rikkahub.data.model.getAssistantOf
 import me.rerere.rikkahub.data.model.getChatModelOf
 import me.rerere.rikkahub.data.model.getStoredAssistantOf
 import me.rerere.rikkahub.data.model.localFileUrls
-import me.rerere.rikkahub.data.model.replaceRegexes
-import me.rerere.rikkahub.data.st.regex.RegexPlacement
-import me.rerere.rikkahub.data.st.regex.getStRegexed
-import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.ai.provider.ModelType
 import me.rerere.rikkahub.data.model.replacePrefixWithSummaries
@@ -254,7 +248,6 @@ private val outputTransformers by lazy {
         CitationMarkerTransformer,
         ThinkTagTransformer,
         Base64ImageToLocalFileTransformer,
-        RegexOutputTransformer,
     )
 }
 
@@ -747,20 +740,11 @@ class ChatService(
                         }
                     }
                 }
-                val assistant = settings.getAssistantById(currentConversation.assistantId)
-                    ?: settings.getCurrentAssistant()
-                val processedContent = preprocessUserInputParts(
-                    content,
-                    assistant,
-                    settings,
-                    currentConversation.modeInjectionIds,
-                )
-
                 // 添加消息到列表
                 val newConversation = currentConversation.copy(
                     messageNodes = currentConversation.messageNodes + UIMessage(
                         role = MessageRole.USER,
-                        parts = processedContent,
+                        parts = content,
                     ).toMessageNode(),
                 )
                 saveConversation(conversationId, newConversation)
@@ -826,48 +810,9 @@ class ChatService(
                 finishInterruptedPendingTools(conversationId)
 
                 val currentConversation = session.state.value
-                // 官方：/send 应用 USER_INPUT 正则，/sendas 应用 SLASH_COMMAND 正则（本地无 SLASH_COMMAND placement，映射 ASSISTANT scope），/sys 不应用
-                val scope = when (role) {
-                    MessageRole.USER -> AssistantAffectScope.USER
-                    MessageRole.ASSISTANT -> AssistantAffectScope.ASSISTANT
-                    else -> null
-                }
-                val processedContent = if (scope != null) {
-                    val settings = settingsStore.settingsFlow.first()
-                    val assistant = settings.getAssistantById(currentConversation.assistantId)
-                        ?: settings.getCurrentAssistant()
-                    // 按插入位置换算官方深度语义（1 = 最新一条）
-                    val insertDepth = if (at == null) {
-                        1
-                    } else {
-                        val index = when {
-                            at < 0 -> (currentConversation.messageNodes.size + at).coerceIn(0, currentConversation.messageNodes.size)
-                            else -> at.coerceIn(0, currentConversation.messageNodes.size)
-                        }
-                        currentConversation.messageNodes.size + 1 - index
-                    }
-                    val activeScripts = mergeActiveRegexScripts(settings, assistant, currentConversation.modeInjectionIds)
-                    content.map { part ->
-                        if (part is UIMessagePart.Text) {
-                            val afterLegacy = part.text.replaceRegexes(settings.allRegexesOf(assistant), scope, visual = false, depth = insertDepth)
-                            part.copy(
-                                text = afterLegacy.getStRegexed(
-                                    scripts = activeScripts,
-                                    placement = if (scope == AssistantAffectScope.USER) RegexPlacement.USER_INPUT else RegexPlacement.SLASH_COMMAND,
-                                    isPrompt = false,
-                                    depth = insertDepth,
-                                )
-                            )
-                        } else {
-                            part
-                        }
-                    }
-                } else {
-                    content
-                }
                 val node = UIMessage(
                     role = role,
-                    parts = processedContent,
+                    parts = content,
                     name = name,
                 ).toMessageNode()
                 val messageNodes = if (at == null) {
@@ -993,6 +938,7 @@ class ChatService(
 
                 val providerHandler = providerManager.getProviderByType(provider)
                 val history = currentConversation.currentMessages.takeLast(12)
+                    .forPromptRegexes(settings, assistant, currentConversation.modeInjectionIds)
                 val narratorSystem = UIMessage.system(
                     "You are the system narrator of a roleplay story. " +
                         "Read the chat history, then write a short narration according to the user's instruction. " +
@@ -1003,17 +949,8 @@ class ChatService(
                     messages = listOf(narratorSystem) + history + UIMessage.user(prompt),
                     params = backgroundTextGenerationParams(model, conversationId),
                 )
-                // 官方 /sysgen trim=true：先按最后一个句子边界裁剪（trimToEndSentence），再走 getRegexedString(message, SLASH_COMMAND)
                 val rawNarration = result.message.toText()
-                val trimmed = if (trim) trimToEndSentence(rawNarration) else rawNarration.trim()
-                val narration = trimmed
-                    .replaceRegexes(settings.allRegexesOf(assistant), AssistantAffectScope.ASSISTANT, visual = false, depth = 1)
-                    .getStRegexed(
-                        scripts = mergeActiveRegexScripts(settings, assistant, currentConversation.modeInjectionIds),
-                        placement = RegexPlacement.SLASH_COMMAND,
-                        isPrompt = true,
-                        depth = 1,
-                    )
+                val narration = if (trim) trimToEndSentence(rawNarration) else rawNarration.trim()
                 if (narration.isBlank()) {
                     addError(
                         IllegalStateException(context.getString(R.string.slash_error_sysgen_empty)),
@@ -1081,40 +1018,6 @@ class ChatService(
         return cp == 0xFE0F || cp in 0x1F300..0x1F5FF || cp in 0x1F600..0x1F64F ||
             cp in 0x1F680..0x1F6FF || cp in 0x1F700..0x1F77F || cp in 0x1F900..0x1F9FF ||
             cp in 0x1FA70..0x1FAFF || cp in 0x2600..0x27BF || cp in 0x2B00..0x2BFF
-    }
-
-    private fun preprocessUserInputParts(
-        parts: List<UIMessagePart>,
-        assistant: Assistant,
-        settings: Settings,
-        conversationModeInjectionIds: Set<Uuid> = emptySet(),
-    ): List<UIMessagePart> {
-        // 提示词层只吃非 promptOnly 脚本；markdownOnly 规则留给显示层（isMarkdown=false 天然不生效）
-        val activeStRegex = mergeActiveRegexScripts(settings, assistant, conversationModeInjectionIds)
-            .filter { !it.promptOnly }
-        return parts.map { part ->
-            when (part) {
-                is UIMessagePart.Text -> {
-                    val afterLegacy = part.text.replaceRegexes(
-                        regexes = settings.allRegexesOf(assistant),
-                        scope = AssistantAffectScope.USER,
-                        visual = false,
-                        // 用户输入即将作为最新消息发出，官方深度语义 1 = 最新
-                        depth = 1
-                    )
-                    part.copy(
-                        text = afterLegacy.getStRegexed(
-                            scripts = activeStRegex,
-                            placement = RegexPlacement.USER_INPUT,
-                            isPrompt = false,
-                            depth = 1,
-                        )
-                    )
-                }
-
-                else -> part
-            }
-        }
     }
 
     // ---- 重新生成消息 ----
@@ -2188,7 +2091,9 @@ class ChatService(
                             "locale" to Locale.getDefault().displayName,
                             "maxChars" to TITLE_MAX_CHARS.toString(),
                             "content" to conversation.currentMessages
-                                .takeLast(4).joinToString("\n\n") { it.summaryAsText() })
+                                .takeLast(4)
+                                .forPromptRegexes(settings, settings.getAssistantOf(conversation), conversation.modeInjectionIds)
+                                .joinToString("\n\n") { it.summaryAsText() })
                     ),
                 ),
                 // 标题原来跟着 fastModelReasoningLevel 走，遇到会思考的模型会花上百个 token
@@ -2242,7 +2147,9 @@ class ChatService(
                         settings.suggestionPrompt.applyPlaceholders(
                             "locale" to Locale.getDefault().displayName,
                             "content" to conversation.currentMessages
-                                .takeLast(8).joinToString("\n\n") { it.summaryAsText() }),
+                                .takeLast(8)
+                                .forPromptRegexes(settings, settings.getAssistantOf(conversation), conversation.modeInjectionIds)
+                                .joinToString("\n\n") { it.summaryAsText() }),
                     )
                 ),
                 params = backgroundTextGenerationParams(model, conversationId, settings.fastModelReasoningLevel),
@@ -2550,7 +2457,12 @@ class ChatService(
         }
 
         val compressedSummaries = coroutineScope {
-            splitMessages(messagesToCompress)
+            splitMessages(
+                messagesToCompress.forPromptRegexes(
+                    settings, settings.getAssistantOf(conversation), conversation.modeInjectionIds,
+                    newerMessages = nodes.size - cutIndex,
+                )
+            )
                 .map { chunk -> async { compressMessages(chunk) } }
                 .awaitAll()
         }
@@ -3095,15 +3007,6 @@ class ChatService(
         if (parts.isEmptyInputMessage()) return
 
         val currentConversation = getConversationFlow(conversationId).value
-        val settings = settingsStore.awaitLoaded()
-        val assistant = settings.getAssistantById(currentConversation.assistantId)
-            ?: settings.getCurrentAssistant()
-        val processedParts = preprocessUserInputParts(
-            parts,
-            assistant,
-            settings,
-            currentConversation.modeInjectionIds,
-        )
         var edited = false
 
         val updatedNodes = currentConversation.messageNodes.map { node ->
@@ -3117,7 +3020,7 @@ class ChatService(
                 // 摘要原地改写：新建分支会丢掉检查点标记，删除摘要时还会露出旧版本。
                 return@map node.copy(
                     messages = node.messages.map { message ->
-                        if (message.id == messageId) message.copy(parts = processedParts) else message
+                        if (message.id == messageId) message.copy(parts = parts) else message
                     }
                 )
             }
@@ -3125,7 +3028,7 @@ class ChatService(
             node.copy(
                 messages = node.messages + UIMessage(
                     role = node.role,
-                    parts = processedParts,
+                    parts = parts,
                     // 编辑的是原消息的内容，来源仍是生成它的模型
                     modelId = original.modelId,
                     modelSnapshot = original.modelSnapshot,

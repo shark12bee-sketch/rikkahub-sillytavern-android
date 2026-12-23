@@ -129,10 +129,11 @@ private fun ReasoningContent(
     scrollState: ScrollState,
     fadeHeight: Float,
     loading: Boolean,
+    messageDepth: Int,
 ) {
     val reasoningRegexes = LocalSettings.current.allRegexesOf(assistant)
     // 流式期间不跑正则：每个 chunk 都全量替换会拖慢重组，生成结束后再处理一次
-    val displayReasoning = remember(reasoning.reasoning, reasoningRegexes, loading) {
+    val displayReasoning = remember(reasoning.reasoning, reasoningRegexes, loading, messageDepth) {
         if (loading) {
             reasoning.reasoning
         } else {
@@ -140,6 +141,7 @@ private fun ReasoningContent(
                 regexes = reasoningRegexes,
                 scope = AssistantAffectScope.ASSISTANT,
                 visual = true,
+                depth = messageDepth + 1,
             )
         }
     }
@@ -211,6 +213,7 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
     assistant: Assistant?,
     fadeHeight: Float = 64f,
     collapsedAdaptiveWidth: Boolean = false,
+    messageDepth: Int = 0,
 ) {
     val (state, loading) = rememberReasoningState(reasoning)
     val thinkingTitle = reasoning.reasoning.extractThinkingTitle()
@@ -260,6 +263,7 @@ fun ChainOfThoughtScope.ChatMessageReasoningStep(
                 reasoning = reasoning,
                 assistant = assistant,
                 expandState = state.expandState,
+                messageDepth = messageDepth,
                 scrollState = state.scrollState,
                 fadeHeight = fadeHeight,
                 loading = loading,

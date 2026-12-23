@@ -3,7 +3,6 @@ package me.rerere.rikkahub.ui.components.richtext
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import kotlinx.coroutines.Dispatchers
@@ -246,10 +245,8 @@ internal fun extractQuickPlainPreview(rawText: String): String {
  * 反复执行耗时正则替换（实测单次可达 1.1 秒）。
  *
  * 关键优化（解决在预设消息之后中间楼层发送消息时卡死与 WebView 闪退）：
+ * - 无深度条件时复用缓存，有深度条件时按当前楼层重新派生。
  * - 发送新消息会使 `lastMessageIndex` 递增，导致历史所有楼层的 `depth = lastMessageIndex - index` 全部变化。
- * - 若当前生效的 `scripts` 没有任何脚本配置了深度过滤（`minDepth > 0` 或 `maxDepth != null`），
- *   `keyOf` 将 `effectiveDepth` 归一化为 `null`；同时对已渲染过的同一消息保留 `lastRenderedText` 作为过渡初值，
- *   彻底杜绝每次点击发送时全会话所有楼层缓存集体失效、所有内嵌 WebView 面板被瞬间销毁并二次重建引发的卡死与崩溃。
  */
 internal object StRegexTextCache {
     private const val MAX_ENTRIES = 160
@@ -293,14 +290,17 @@ internal object StRegexTextCache {
         varVersion: Long = TavernVariableStore.mutationVersion,
         formatterVersion: Long = TavernRuntimeManager.messageFormatterVersion,
     ): CacheKey {
-        val effectiveDepth = if (depth != null && scriptsUseDepthFilter(scripts, placement)) depth else null
+        val nativeDepth = assistant?.effectiveRegexes.orEmpty().any {
+            it.enabled && !it.promptOnly && scope in it.affectingScope && (it.minDepth > 0 || it.maxDepth > 0)
+        }
+        val effectiveDepth = depth?.takeIf { nativeDepth || scriptsUseDepthFilter(scripts, placement) }
         return CacheKey(
             textHash = text.hashCode(),
             textLen = text.length,
             scripts = scripts,
             assistantId = assistant?.id?.toString(),
             assistantName = assistant?.tavernData?.nickname?.takeIf { it.isNotBlank() } ?: assistant?.name,
-            assistantRegexes = assistant?.regexes.orEmpty(),
+            assistantRegexes = assistant?.effectiveRegexes.orEmpty(),
             scope = scope,
             placement = placement,
             depth = effectiveDepth,
@@ -571,7 +571,7 @@ internal fun computePureKotlinRegexedText(
         ?: ""
     val effectiveUser = userName?.takeIf { it.isNotBlank() } ?: "User"
     val sub = buildMacroSubstitutor(charName, effectiveUser, conversationId, assistant)
-    val afterAssistantRegex = sub(text.replaceRegexes(assistant = assistant, scope = scope, visual = true))
+    val afterAssistantRegex = sub(text.replaceRegexes(assistant = assistant, scope = scope, visual = true, depth = depth?.plus(1) ?: 0))
     val regexed = RegexScriptEngine.getRegexedString(
         rawString = afterAssistantRegex,
         scripts = scripts,
@@ -619,7 +619,7 @@ internal fun computeStRegexedText(
     } else {
         text
     }
-    val afterAssistantRegex = sub(beforeRegexText.replaceRegexes(assistant = assistant, scope = scope, visual = true))
+    val afterAssistantRegex = sub(beforeRegexText.replaceRegexes(assistant = assistant, scope = scope, visual = true, depth = depth?.plus(1) ?: 0))
     val regexed = RegexScriptEngine.getRegexedString(
         rawString = afterAssistantRegex,
         scripts = scripts,
@@ -681,7 +681,7 @@ internal suspend fun computeStRegexedTextAsync(
     } else {
         cleanedText
     }
-    val afterAssistantRegex = sub(beforeRegexText.replaceRegexes(assistant = assistant, scope = scope, visual = true))
+    val afterAssistantRegex = sub(beforeRegexText.replaceRegexes(assistant = assistant, scope = scope, visual = true, depth = depth?.plus(1) ?: 0))
     val regexed = RegexScriptEngine.getRegexedString(
         rawString = afterAssistantRegex,
         scripts = scripts,
@@ -723,12 +723,11 @@ internal fun rememberStRegexedTextWithStatus(
 ): StRegexRenderResult {
     val formatterVersion by TavernRuntimeManager.messageFormatterVersionFlow.collectAsState()
     val hasFormatterHooks = TavernRuntimeManager.hasMessageFormatterHooks
-    if (scripts.isEmpty() && assistant?.regexes.isNullOrEmpty() && !hasFormatterHooks &&
+    if (scripts.isEmpty() && assistant?.effectiveRegexes.isNullOrEmpty() && !hasFormatterHooks &&
         !text.contains("{{") && !text.contains("〔") && !text.contains("[出图]")
     ) {
         return StRegexRenderResult(text = text, isComputing = false)
     }
-    val lastRenderedHolder = remember(text) { mutableStateOf<String?>(null) }
     val varVersion = TavernVariableStore.mutationVersion
     val cacheKey = remember(
         text,
@@ -760,7 +759,6 @@ internal fun rememberStRegexedTextWithStatus(
         StRegexTextCache.get(cacheKey, text)
     }
     if (cached != null) {
-        lastRenderedHolder.value = cached
         return StRegexRenderResult(text = cached, isComputing = false)
     }
 
@@ -773,7 +771,6 @@ internal fun rememberStRegexedTextWithStatus(
         val syncResult = remember(cacheKey, text, scripts, assistant, scope, placement, depth, userName, conversationId) {
             computeStRegexedText(text, scripts, assistant, scope, placement, depth, userName, conversationId)
         }
-        lastRenderedHolder.value = syncResult
         return StRegexRenderResult(text = syncResult, isComputing = false)
     }
 
@@ -781,10 +778,7 @@ internal fun rememberStRegexedTextWithStatus(
     // 首帧先同步执行纯 Kotlin 正则（isComputing = false，立刻呈现排版界面），后台异步追加 MessageFormatter 钩子结果
     val initialPreview = remember(cacheKey, text) {
         StRegexTextCache.get(cacheKey, text)?.let {
-            lastRenderedHolder.value = it
             StRegexRenderResult(text = it, isComputing = false)
-        } ?: lastRenderedHolder.value?.let { prev ->
-            StRegexRenderResult(text = prev, isComputing = false)
         } ?: if (text.length <= 50_000) {
             val fastKotlin = computePureKotlinRegexedText(
                 rawInputText = text,
@@ -796,7 +790,6 @@ internal fun rememberStRegexedTextWithStatus(
                 userName = userName,
                 conversationId = conversationId,
             )
-            lastRenderedHolder.value = fastKotlin
             StRegexRenderResult(text = fastKotlin, isComputing = false)
         } else {
             StRegexRenderResult(
@@ -805,33 +798,33 @@ internal fun rememberStRegexedTextWithStatus(
             )
         }
     }
-    val asyncResult by produceState(
-        initialValue = initialPreview,
-        cacheKey,
-        text,
-    ) {
-        val hit = StRegexTextCache.get(cacheKey, text)
-        value = if (hit != null) {
-            lastRenderedHolder.value = hit
-            StRegexRenderResult(text = hit, isComputing = false)
-        } else {
-            val computed = withContext(Dispatchers.Default) {
-                computeStRegexedTextAsync(
-                    text = text,
-                    scripts = scripts,
-                    assistant = assistant,
-                    scope = scope,
-                    placement = placement,
-                    depth = depth,
-                    userName = userName,
-                    conversationId = conversationId,
-                )
+    return androidx.compose.runtime.key(cacheKey, text) {
+        val asyncResult by produceState(
+            initialValue = initialPreview,
+            cacheKey,
+            text,
+        ) {
+            val hit = StRegexTextCache.get(cacheKey, text)
+            value = if (hit != null) {
+                StRegexRenderResult(text = hit, isComputing = false)
+            } else {
+                val computed = withContext(Dispatchers.Default) {
+                    computeStRegexedTextAsync(
+                        text = text,
+                        scripts = scripts,
+                        assistant = assistant,
+                        scope = scope,
+                        placement = placement,
+                        depth = depth,
+                        userName = userName,
+                        conversationId = conversationId,
+                    )
+                }
+                StRegexRenderResult(text = computed, isComputing = false)
             }
-            lastRenderedHolder.value = computed
-            StRegexRenderResult(text = computed, isComputing = false)
         }
+        asyncResult
     }
-    return asyncResult
 }
 
 @Composable

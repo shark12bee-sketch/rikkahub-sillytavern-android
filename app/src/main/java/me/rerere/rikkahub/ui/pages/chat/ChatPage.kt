@@ -96,6 +96,8 @@ import me.rerere.hugeicons.stroke.Telephone
 import me.rerere.hugeicons.stroke.Video01
 import me.rerere.rikkahub.R
 import me.rerere.rikkahub.data.ai.transformers.visualTransforms
+import me.rerere.rikkahub.data.ai.transformers.regexMessageCopies
+import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.ai.core.MessageRole
 import kotlinx.serialization.json.JsonPrimitive
@@ -623,30 +625,47 @@ private fun ChatPageContent(
     var webEditText by remember { mutableStateOf("") }
     var webScrollToMessageId by remember { mutableStateOf<String?>(null) }
 
-    // WebView 模式下的展示用消息：与原生渲染同一套展示层转换
-    var displayMessages by remember { mutableStateOf(conversation.currentMessages) }
-    LaunchedEffect(conversation.currentMessages, frontendCardPreferredNow, loadingJob != null) {
-        displayMessages = conversation.currentMessages
-        displayMessages = if (!frontendCardPreferredNow) {
-            conversation.currentMessages
-        } else {
-            runCatching {
-                conversation.currentMessages.visualTransforms(
+
+    // Keep the changing assistant tail out of the history effect. The generation loop
+    // already applies structural transforms to that tail, never message regexes.
+    val rawMessages = conversation.currentMessages
+    val streamingTail = frontendCardPreferredNow && loadingJob != null &&
+        rawMessages.lastOrNull()?.role == me.rerere.ai.core.MessageRole.ASSISTANT
+    val history = if (streamingTail) rawMessages.dropLast(1) else rawMessages
+    var webHistory by remember(history, streamingTail, setting, conversation.id, conversation.modeInjectionIds) {
+        mutableStateOf(history)
+    }
+    LaunchedEffect(history, streamingTail, frontendCardPreferredNow, setting, conversation.id, conversation.modeInjectionIds) {
+        if (frontendCardPreferredNow) {
+            webHistory = runCatching {
+                history.visualTransforms(
                     transformers = listOf(
                         me.rerere.rikkahub.data.ai.transformers.ThinkTagTransformer,
                         me.rerere.rikkahub.data.ai.transformers.OutputTagCleanupTransformer,
-                    ) + if (loadingJob == null) listOf(
-                        me.rerere.rikkahub.data.ai.transformers.RegexVisualTransformer,
-                    ) else emptyList(),
+                    ),
                     context = context,
                     model = currentChatModel ?: me.rerere.ai.provider.Model(),
-                    assistant = setting.getAssistantOf(conversation),
+                    assistant = chatAssistant,
                     settings = setting,
                     conversationId = conversation.id,
+                ).regexMessageCopies(
+                    chatAssistant.effectiveRegexes,
+                    mergeActiveRegexScripts(setting, chatAssistant, conversation.modeInjectionIds),
+                    visual = true,
+                    newerMessages = if (streamingTail) 1 else 0,
                 )
-            }.getOrDefault(conversation.currentMessages)
+            }.getOrDefault(history)
         }
     }
+    val displayMessages = if (streamingTail) {
+        val scripts = remember(setting, chatAssistant, conversation.modeInjectionIds) {
+            mergeActiveRegexScripts(setting, chatAssistant, conversation.modeInjectionIds)
+        }
+        val tail = remember(rawMessages.last(), chatAssistant.effectiveRegexes, scripts) {
+            listOf(rawMessages.last()).regexMessageCopies(chatAssistant.effectiveRegexes, scripts, visual = true)
+        }
+        webHistory + tail
+    } else webHistory
 
     // 压缩后页面只展示检查点及其后的消息，旧记录由摘要替代
     val webHiddenPrefixCount = remember(conversation.messageNodes) {

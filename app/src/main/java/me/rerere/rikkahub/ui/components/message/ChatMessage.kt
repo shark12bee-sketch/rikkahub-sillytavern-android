@@ -119,6 +119,8 @@ import androidx.compose.ui.draw.shadow
 import me.rerere.rikkahub.data.st.regex.RegexPlacement
 import me.rerere.rikkahub.data.st.regex.RegexScript
 import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
+import me.rerere.rikkahub.data.st.regex.getStRegexed
+import me.rerere.rikkahub.data.model.replaceRegexes
 import me.rerere.rikkahub.data.st.runtime.TavernRuntimeManager
 import me.rerere.rikkahub.ui.components.richtext.rememberStRegexedText
 import kotlin.uuid.Uuid
@@ -383,7 +385,10 @@ internal fun MessagePartsBlock(
     // 三源合并的 ST 正则（全局 + 预设内嵌 + 卡内嵌）：显示层在此统一收口
     val stRegexScripts = remember(
         assistant?.id,
-        assistant?.regexes,
+        assistant?.effectiveRegexes,
+        assistant?.regexesEnabled,
+        assistant?.modeInjectionIds,
+        settings.regexGroups,
         assistant?.tavernData,
         settings.globalRegexes,
         settings.modeInjections,
@@ -429,6 +434,7 @@ internal fun MessagePartsBlock(
                                 key(step.reasoning.createdAt) {
                                     ChatMessageReasoningStep(
                                         reasoning = step.reasoning,
+                                        messageDepth = messageDepth,
                                         model = model,
                                         assistant = assistant,
                                         collapsedAdaptiveWidth = isReasoningOnlyBlock,
@@ -973,9 +979,15 @@ private fun displayStRegexedText(
     userName: String,
     loading: Boolean,
 ): String {
-    // 流式期间整条重算会卡，生成结束后再一次性生效
     val thoughtSettings = LocalSettings.current.displaySetting.customThought
-    if (loading) return me.rerere.rikkahub.data.ai.visibleThoughtTags(raw, thoughtSettings)
+    if (loading) {
+        // Only the live bubble changes. Never use the previous preview as input.
+        val preview = remember(raw, assistant?.effectiveRegexes, scripts, scope, placement, depth) {
+            raw.replaceRegexes(assistant, scope, visual = true, depth = depth + 1)
+                .getStRegexed(scripts, placement, isMarkdown = true, depth = depth)
+        }
+        return me.rerere.rikkahub.data.ai.visibleThoughtTags(preview, thoughtSettings)
+    }
     val rendered = rememberStRegexedText(
         text = raw,
         scripts = scripts,

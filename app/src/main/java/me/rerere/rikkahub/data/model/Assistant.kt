@@ -219,8 +219,7 @@ data class RegexGroup(
     val regexes: List<AssistantRegex> = emptyList(),
 )
 
-// 流式输出时每个chunk都会调用replaceRegexes
-// 否则长回复期间会重复编译上万次；编译失败也缓存，避免反复构造异常
+// 同一请求内的历史消息复用编译结果，失败也缓存。
 private val regexCache = SimpleCache.builder<String, Result<Regex>>()
     .expireAfterWrite(10, TimeUnit.MINUTES)
     .build()
@@ -262,15 +261,6 @@ fun String.replaceRegexes(
     depth: Int = 0, // 官方酒馆深度语义：1 = 最新一条消息；0/未知 = 不按深度过滤
 ): String = replaceRegexes(assistant?.effectiveRegexes.orEmpty(), scope, visual, depth)
 
-/** 对用户输入的文本应用助手作用于用户消息的正则替换 */
-fun List<UIMessagePart>.replaceUserRegexes(assistant: Assistant): List<UIMessagePart> = map { part ->
-    if (part is UIMessagePart.Text) {
-        part.copy(text = part.text.replaceRegexes(assistant, AssistantAffectScope.USER, visual = false))
-    } else {
-        part
-    }
-}
-
 /** 对一组正则依次应用（角色卡正则 + 全局正则合并后走这里） */
 fun String.replaceRegexes(
     regexes: List<AssistantRegex>,
@@ -299,7 +289,7 @@ fun String.replaceRegexes(
     }
 }
 
-// {{match}} 替换结果同样缓存：流式期间每个chunk每条消息都会调用
+// 缓存 {{match}} 替换模板，不缓存消息内容。
 private val matchReplacementCache = SimpleCache.builder<String, String>()
     .expireAfterWrite(10, TimeUnit.MINUTES)
     .build()

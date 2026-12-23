@@ -7,81 +7,58 @@ import me.rerere.rikkahub.data.model.Assistant
 import me.rerere.rikkahub.data.model.AssistantAffectScope
 import me.rerere.rikkahub.data.model.AssistantRegex
 import me.rerere.rikkahub.data.model.replaceRegexes
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.datastore.allRegexesOf
+import me.rerere.rikkahub.data.st.regex.RegexPlacement
+import me.rerere.rikkahub.data.st.regex.RegexScript
+import me.rerere.rikkahub.data.st.regex.getStRegexed
+import me.rerere.rikkahub.data.st.regex.mergeActiveRegexScripts
 import kotlin.uuid.Uuid
-import org.koin.core.component.KoinComponent
 
-// 生成循环每步重跑，带 depth 条件的正则会因为 depth 逐轮变化而翻转判定，故按用户轮冻结
-// key = assistantId:conversationId:lastUserMsgId → (messageId → depth)
-private val depthMemo = java.util.concurrent.ConcurrentHashMap<String, MutableMap<String, Int>>()
-
-internal fun List<UIMessage>.replaceRegexesForDisplay(
+// Only derive provider input. Never register a message regex as a generation output transformer.
+internal fun List<UIMessage>.forPromptRegexes(
+    settings: Settings,
     assistant: Assistant,
-    conversationId: Uuid?,
+    modeInjectionIds: Set<Uuid>,
+    newerMessages: Int = 0,
+): List<UIMessage> {
+    // Global rules already run in the native pass. Do not also run their ST projections.
+    val embedded = mergeActiveRegexScripts(settings, assistant, modeInjectionIds, global = emptyList())
+    return regexMessageCopies(settings.allRegexesOf(assistant), embedded, visual = false, newerMessages = newerMessages)
+}
+
+internal fun List<UIMessage>.regexMessageCopies(
+    regexes: List<AssistantRegex>,
+    scripts: List<RegexScript>,
     visual: Boolean,
-    globalRegexes: List<AssistantRegex> = emptyList(),
+    newerMessages: Int = 0,
 ): List<UIMessage> {
-    val regexes = assistant.effectiveRegexes + globalRegexes
-    if (regexes.isEmpty()) return this
-    val lastUserMsgId = lastOrNull { it.role == MessageRole.USER }?.id?.toString()
-    val memo = if (lastUserMsgId != null) {
-        val memoKey = "${assistant.id}:${conversationId ?: "no-conversation"}:$lastUserMsgId"
-        depthMemo.getOrPut(memoKey) {
-            if (depthMemo.size >= 64) depthMemo.clear()
-            java.util.concurrent.ConcurrentHashMap()
+    if (regexes.isEmpty() && scripts.isEmpty()) return this
+    var remaining = count { !it.isSynthetic } + newerMessages
+    return map { message ->
+        if (message.isSynthetic) return@map message
+        // Native depth starts at one. ST counts the number of newer chat messages.
+        val depth = --remaining
+        val scope = when (message.role) {
+            MessageRole.USER -> AssistantAffectScope.USER
+            MessageRole.ASSISTANT -> AssistantAffectScope.ASSISTANT
+            else -> return@map message
         }
-    } else {
-        null
-    }
-    return mapIndexed { index, message ->
-        // 官方深度语义：1 = 最新一条消息
-        val depth = memo?.getOrPut(message.id.toString()) { size - index } ?: (size - index)
-        if (message.role != MessageRole.ASSISTANT) return@mapIndexed message
-        message.copy(
-            parts = message.parts.map { part ->
-                when (part) {
-                    is UIMessagePart.Text -> part.copy(
-                        text = part.text.replaceRegexes(regexes, AssistantAffectScope.ASSISTANT, visual, depth),
-                    )
-
-                    is UIMessagePart.Reasoning -> part.copy(
-                        reasoning = part.reasoning.replaceRegexes(regexes, AssistantAffectScope.ASSISTANT, visual, depth),
-                    )
-
-                    else -> part
+        val placement = if (scope == AssistantAffectScope.USER) RegexPlacement.USER_INPUT else RegexPlacement.AI_OUTPUT
+        val parts = message.parts.map { part ->
+            when (part) {
+                is UIMessagePart.Text -> {
+                    val text = part.text.replaceRegexes(regexes, scope, visual, depth + 1)
+                        .getStRegexed(scripts, placement, isMarkdown = visual, isPrompt = !visual, depth = depth)
+                    if (text == part.text) part else part.copy(text = text)
                 }
+                is UIMessagePart.Reasoning -> {
+                    val text = part.reasoning.replaceRegexes(regexes, scope, visual, depth + 1)
+                    if (text == part.reasoning) part else part.copy(reasoning = text)
+                }
+                else -> part
             }
-        )
+        }
+        if (parts == message.parts) message else message.copy(parts = parts)
     }
-}
-
-// 提示词层：结果会写回会话，markdownOnly 的正则（前端卡 HTML）必须跳过
-
-// 流式期间只处理正在生成的最后一条：历史已被写回正则结果，逐 chunk 全量重跑卡顿且会二次替换
-internal fun List<UIMessage>.applyStreamingRegexTail(
-    assistant: Assistant,
-    conversationId: Uuid?,
-    globalRegexes: List<AssistantRegex> = emptyList(),
-): List<UIMessage> {
-    val last = lastOrNull()?.takeIf { it.role == MessageRole.ASSISTANT } ?: return this
-    return dropLast(1) + listOf(last).replaceRegexesForDisplay(assistant, conversationId, visual = false, globalRegexes)
-}
-
-object RegexOutputTransformer : OutputMessageTransformer, KoinComponent {
-    override suspend fun visualTransform(
-        ctx: TransformerContext,
-        messages: List<UIMessage>,
-    ): List<UIMessage> = messages.replaceRegexesForDisplay(
-        ctx.assistant, ctx.conversationId, visual = false, globalRegexes = ctx.settings.globalRegexes,
-    )
-}
-
-// 纯显示层：结果只进渲染
-
-object RegexVisualTransformer : OutputMessageTransformer {
-    override suspend fun visualTransform(
-        ctx: TransformerContext,
-        messages: List<UIMessage>,
-    ): List<UIMessage> = messages.replaceRegexesForDisplay(
-        ctx.assistant, ctx.conversationId, visual = true, globalRegexes = ctx.settings.globalRegexes,
-    )
 }
