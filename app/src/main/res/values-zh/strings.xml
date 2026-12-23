@@ -144,6 +144,11 @@
   <string name="assistant_page_regex_affecting_scopes">影响范围：</string>
   <string name="assistant_page_regex_desc">定义正则表达式模式，在发送/接收消息前对其进行转换</string>
   <string name="assistant_page_regex_find_regex">查找正则表达式</string>
+  <string name="assistant_page_regex_min_depth">最小深度</string>
+  <string name="assistant_page_regex_max_depth">最大深度</string>
+  <string name="assistant_page_regex_depth_hint">包含两端。留空或填 0 表示该端不限。</string>
+  <string name="assistant_page_regex_depth_order">最小深度不能大于最大深度，当前修改未保存。</string>
+  <string name="assistant_page_regex_depth_overflow">深度超出整数范围，当前修改未保存。</string>
   <string name="assistant_page_regex_import">导入酒馆正则脚本</string>
   <string name="assistant_page_regex_import_failed">未识别到酒馆正则脚本（缺少 scriptName/findRegex 字段）</string>
   <string name="assistant_page_regex_imported">已导入 %d 条正则</string>

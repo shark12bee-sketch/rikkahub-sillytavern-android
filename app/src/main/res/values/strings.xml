@@ -144,6 +144,11 @@
   <string name="assistant_page_regex_affecting_scopes">Affecting Scopes:</string>
   <string name="assistant_page_regex_desc">Define regex patterns to transform messages before sending/receiving</string>
   <string name="assistant_page_regex_find_regex">Find Regex</string>
+  <string name="assistant_page_regex_min_depth">Min depth</string>
+  <string name="assistant_page_regex_max_depth">Max depth</string>
+  <string name="assistant_page_regex_depth_hint">Both limits are inclusive. Leave either field blank or enter 0 for no limit.</string>
+  <string name="assistant_page_regex_depth_order">Minimum depth exceeds maximum depth. Changes have not been saved.</string>
+  <string name="assistant_page_regex_depth_overflow">Depth exceeds the integer range. Changes have not been saved.</string>
   <string name="assistant_page_regex_import">Import SillyTavern Regex Script</string>
   <string name="assistant_page_regex_import_failed">Not a SillyTavern regex script (scriptName/findRegex missing)</string>
   <string name="assistant_page_regex_imported">Imported %d regex scripts</string>

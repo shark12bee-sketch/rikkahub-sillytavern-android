@@ -11,6 +11,7 @@ import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.FlowRow
@@ -63,6 +64,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
@@ -580,6 +582,68 @@ private fun AssistantPromptContent(
     }
 }
 
+private data class RegexDepthDraft(val lower: String, val upper: String) {
+    val min = lower.ifEmpty { "0" }.toIntOrNull()
+    val max = upper.ifEmpty { "0" }.toIntOrNull()
+    val error = when {
+        min == null || max == null -> R.string.assistant_page_regex_depth_overflow
+        max > 0 && min > max -> R.string.assistant_page_regex_depth_order
+        else -> null
+    }
+}
+
+@Composable
+private fun RegexDepthFields(
+    regex: AssistantRegex,
+    onChange: (Int, Int) -> Unit,
+) {
+    // Non-positive bounds mean unlimited in AssistantRegex. Never persist invalid drafts.
+    var draft by remember(regex.id, regex.minDepth, regex.maxDepth) {
+        mutableStateOf(
+            RegexDepthDraft(
+                regex.minDepth.takeIf { it > 0 }?.toString().orEmpty(),
+                regex.maxDepth.takeIf { it > 0 }?.toString().orEmpty(),
+            )
+        )
+    }
+
+    fun updateBounds(next: RegexDepthDraft) {
+        if (!next.lower.all { it in '0'..'9' } || !next.upper.all { it in '0'..'9' }) return
+        draft = next
+        if (next.error != null) return
+        val min = next.min ?: return
+        val max = next.max ?: return
+        if (min != regex.minDepth || max != regex.maxDepth) onChange(min, max)
+    }
+
+    val error = draft.error
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        OutlinedTextField(
+            value = draft.lower,
+            onValueChange = { updateBounds(draft.copy(lower = it)) },
+            modifier = Modifier.weight(1f),
+            label = { Text(stringResource(R.string.assistant_page_regex_min_depth)) },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            singleLine = true,
+            isError = error != null,
+        )
+        OutlinedTextField(
+            value = draft.upper,
+            onValueChange = { updateBounds(draft.copy(upper = it)) },
+            modifier = Modifier.weight(1f),
+            label = { Text(stringResource(R.string.assistant_page_regex_max_depth)) },
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+            singleLine = true,
+            isError = error != null,
+        )
+    }
+    Text(
+        text = stringResource(error ?: R.string.assistant_page_regex_depth_hint),
+        style = MaterialTheme.typography.bodySmall,
+        color = if (error == null) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error,
+    )
+}
+
 @Composable
 internal fun AssistantRegexCard(
     regex: AssistantRegex,
@@ -715,6 +779,14 @@ internal fun AssistantRegexCard(
                         label = { Text(stringResource(R.string.assistant_page_regex_replace_string)) },
                         placeholder = { Text("e.g., [EMAIL]") }
                     )
+
+                    RegexDepthFields(regex) { min, max ->
+                        onUpdate(
+                            regexes.mapIndexed { i, reg ->
+                                if (i == index) reg.copy(minDepth = min, maxDepth = max) else reg
+                            }
+                        )
+                    }
 
                     Text(
                         text = stringResource(R.string.assistant_page_regex_affecting_scopes),
