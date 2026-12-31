@@ -1,4 +1,4 @@
-name: Regex history Debug APK
+name: Listen Together Debug APK
 on:
   push:
     branches: [ci/preset-groups-debug]
@@ -27,13 +27,14 @@ jobs:
       - run: chmod +x gradlew
       - name: Build trial APK
         run: |
-          ./gradlew :app:testDebugUnitTest --tests me.rerere.rikkahub.data.datastore.RegexDepthPersistenceTest --tests me.rerere.rikkahub.data.ai.transformers.RegexDisplayLayerTest --tests me.rerere.rikkahub.data.ai.transformers.RegexStreamingTailTest :app:assembleDebug -x :web:buildWebUi --stacktrace
+          ./gradlew :app:testDebugUnitTest --tests me.rerere.rikkahub.listen.ListenTest :app:assembleDebug -x :web:buildWebUi --stacktrace
+          grep '<testsuite ' app/build/test-results/testDebugUnitTest/TEST-me.rerere.rikkahub.listen.ListenTest.xml
           mkdir -p trial-apk
-          cp app/build/outputs/apk/debug/app-debug.apk trial-apk/huadeng-3.4.0-regex-history-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk trial-apk/huadeng-3.4.0-listen-together-debug.apk
           sha256sum trial-apk/*.apk > trial-apk/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: huadeng-regex-history-debug
+          name: huadeng-listen-together-debug
           path: trial-apk/
           if-no-files-found: error

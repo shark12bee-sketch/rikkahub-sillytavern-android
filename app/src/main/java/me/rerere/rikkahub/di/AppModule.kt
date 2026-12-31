@@ -27,6 +27,7 @@ import org.koin.dsl.module
 
 val appModule = module {
     single<Json> { JsonInstant }
+    single { me.rerere.rikkahub.listen.ListenSession(get<android.content.Context>().applicationContext) }
 
     single {
         AppEventBus()

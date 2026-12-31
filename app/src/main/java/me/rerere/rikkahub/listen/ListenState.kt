@@ -1,0 +1,43 @@
+package me.rerere.rikkahub.listen
+
+internal data class Binding(val conversation: String, val assistant: String, val uid: String, val peer: String)
+internal enum class Delivery { Pending, Sent, Failed, Received }
+internal data class Bubble(
+    val id: String, val sender: String, val text: String, val time: Long, val delivery: Delivery,
+    val remote: Boolean = false,
+)
+internal enum class ListenSignal {
+    RoomJoined, RoomExited, TrackChanged, PlaybackStateChanged, UserMessageReceived, ConnectionChanged, ScheduledWakeup
+}
+internal data class ListenEvent(
+    val signal: ListenSignal, val binding: Binding, val roomId: String?, val playback: Playback?,
+    val connection: String, val chatConnected: Boolean, val message: Bubble? = null, val time: Long = System.currentTimeMillis(),
+)
+
+internal data class ListenState(
+    val account: Identity? = null,
+    val accountStatus: String = "未登录",
+    val qr: String? = null,
+    val busy: Boolean = false,
+    val peer: String = "",
+    val binding: Binding? = null,
+    val status: String = "未监听",
+    val invite: Invite? = null,
+    val room: Room? = null,
+    val playback: Playback? = null,
+    val connected: Boolean = false,
+    val stopping: Boolean = false,
+    val bubbles: List<Bubble> = emptyList(),
+    val logs: List<String> = emptyList(),
+)
+
+// HTTP acknowledgement and NIM echo may arrive in either order. Match only
+// an unconfirmed local row, and consume it once, even for identical texts.
+internal fun List<Bubble>.received(next: Bubble, self: String): List<Bubble> {
+    if (any { it.remote && it.id == next.id }) return this
+    val local = if (next.sender != self) -1 else indexOfFirst {
+        !it.remote && it.sender == self && it.text == next.text &&
+            next.time - it.time in -3000L..60000L
+    }
+    return (filterIndexed { i, _ -> i != local } + next).sortedBy { it.time }.takeLast(200)
+}

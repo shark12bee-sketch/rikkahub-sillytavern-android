@@ -292,6 +292,15 @@
       android:exported="false"
       android:foregroundServiceType="microphone" />
 
+    <service
+      android:name=".listen.ListenService"
+      android:exported="false"
+      android:foregroundServiceType="specialUse">
+      <property
+        android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+        android:value="User-started live listening room presence, invite monitoring and real-time room chat until stopped" />
+    </service>
+
     <!-- 微信 Bot (iLink 协议): 长轮询收微信消息, 转给关联助手处理, 回复发回微信 -->
     <service
       android:name=".service.WeixinBotService"

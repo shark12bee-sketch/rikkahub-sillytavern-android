@@ -430,6 +430,7 @@ private fun ChatPageContent(
 
     var previewMode by rememberSaveable { mutableStateOf(false) }
     val hazeState = rememberHazeState()
+    var showListen by rememberSaveable(conversation.id) { mutableStateOf(false) }
     var showFilesSheet by remember { mutableStateOf(false) }
     val attachmentPickerActions = rememberChatAttachmentPickerActions(
         inputState = inputState,
@@ -1889,6 +1890,11 @@ private fun ChatPageContent(
             }
         }
 
+        if (showListen) {
+            me.rerere.rikkahub.listen.ListenPage(conversation.id.toString(), chatAssistant.id.toString()) {
+                showListen = false
+            }
+        }
         if (showFilesSheet) {
             ChatFilesPickerSheet(
                 inputState = inputState,
@@ -1899,6 +1905,7 @@ private fun ChatPageContent(
                 vm = vm,
                 attachmentPickerActions = attachmentPickerActions,
                 onStartVoiceMode = onStartVoiceMode,
+                onListen = { showFilesSheet = false; showListen = true },
                 onDismiss = { showFilesSheet = false },
             )
         }
@@ -1914,6 +1921,7 @@ private fun ChatFilesPickerSheet(
     chatModel: Model?,
     vm: ChatVM,
     attachmentPickerActions: ChatAttachmentPickerActions,
+    onListen: () -> Unit,
     onStartVoiceMode: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1935,6 +1943,7 @@ private fun ChatFilesPickerSheet(
         sheetState = filesSheetState,
         onDismissRequest = { dismissAll() },
     ) {
+        TextButton(onClick = onListen) { Text("网易云一起听") }
         FilesPicker(
             conversation = conversation,
             state = inputState,
