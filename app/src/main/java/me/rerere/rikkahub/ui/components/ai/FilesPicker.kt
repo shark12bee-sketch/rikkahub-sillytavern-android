@@ -98,6 +98,7 @@ private enum class FilesPickerPage {
 
 @Composable
 internal fun FilesPicker(
+    onListen: () -> Unit,
     conversation: Conversation,
     // 会话视角下的助手和模型：会话开始后以会话上固定的配置为准
     assistant: Assistant,
@@ -197,7 +198,7 @@ internal fun FilesPicker(
                 val showWorkspace = workspaces.isNotEmpty()
                 val showMcp = settings.mcpServers.isNotEmpty()
                 // 2 固定项 = 扩展 + 压缩，另有酒馆开关与插件入口两个本地固定项
-                val itemCount = 4 + listOf(showWorkspace, showWorkspace && showCwd, showMcp).count { it }
+                val itemCount = 5 + listOf(showWorkspace, showWorkspace && showCwd, showMcp).count { it }
                 var itemIndex = 0
                 Column(
                     verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
@@ -337,6 +338,17 @@ internal fun FilesPicker(
                         },
                     ) {
                         Text(stringResource(R.string.tavern_quick_toggle))
+                    }
+
+                    SegmentedListItem(
+                        onClick = onListen,
+                        shapes = ListItemDefaults.segmentedShapes(index = itemIndex++, count = itemCount),
+                        leadingContent = {
+                            Icon(androidx.compose.ui.res.painterResource(R.drawable.ic_listen_headphones), null)
+                        },
+                        trailingContent = { Icon(HugeIcons.ArrowRight01, contentDescription = null) },
+                    ) {
+                        Text("网易云一起听")
                     }
 
                     // 插件管理入口

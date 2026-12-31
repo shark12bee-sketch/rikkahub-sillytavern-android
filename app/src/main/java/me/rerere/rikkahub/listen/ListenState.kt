@@ -4,7 +4,7 @@ internal data class Binding(val conversation: String, val assistant: String, val
 internal enum class Delivery { Pending, Sent, Failed, Received }
 internal data class Bubble(
     val id: String, val sender: String, val text: String, val time: Long, val delivery: Delivery,
-    val remote: Boolean = false,
+    val remote: Boolean = false, val fallbackId: Boolean = false,
 )
 internal enum class ListenSignal {
     RoomJoined, RoomExited, TrackChanged, PlaybackStateChanged, UserMessageReceived, ConnectionChanged, ScheduledWakeup
@@ -25,16 +25,26 @@ internal data class ListenState(
     val invite: Invite? = null,
     val room: Room? = null,
     val playback: Playback? = null,
-    val connected: Boolean = false,
+    val reception: Reception = Reception.Idle,
+    val autoAccept: Boolean = false,
     val stopping: Boolean = false,
     val bubbles: List<Bubble> = emptyList(),
     val logs: List<String> = emptyList(),
-)
+) {
+    fun autoAllows(invite: Invite, now: Long): Boolean =
+        autoAccept && !stopping && binding != null && binding.peer == peer && room == null && invite.allowed(binding, now)
+
+    val connected get() = reception == Reception.Live
+}
 
 // HTTP acknowledgement and NIM echo may arrive in either order. Match only
 // an unconfirmed local row, and consume it once, even for identical texts.
 internal fun List<Bubble>.received(next: Bubble, self: String): List<Bubble> {
-    if (any { it.remote && it.id == next.id }) return this
+    val duplicate = any {
+        it.remote && it.sender == next.sender && (it.id == next.id ||
+            ((it.fallbackId || next.fallbackId) && it.time == next.time && it.text == next.text))
+    }
+    if (duplicate) return this
     val local = if (next.sender != self) -1 else indexOfFirst {
         !it.remote && it.sender == self && it.text == next.text &&
             next.time - it.time in -3000L..60000L

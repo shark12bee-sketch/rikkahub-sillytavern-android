@@ -1943,8 +1943,8 @@ private fun ChatFilesPickerSheet(
         sheetState = filesSheetState,
         onDismissRequest = { dismissAll() },
     ) {
-        TextButton(onClick = onListen) { Text("网易云一起听") }
         FilesPicker(
+            onListen = onListen,
             conversation = conversation,
             state = inputState,
             assistant = assistant,

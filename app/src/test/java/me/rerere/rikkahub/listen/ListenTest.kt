@@ -7,11 +7,11 @@ import org.junit.Test
 
 class ListenTest {
     private val now = 1_000_000L
-    private fun invite(sender: String = "12", inviter: String = sender, time: Long = now, type: Int = 23) =
+    private fun invite(sender: String = "12", inviter: String = sender, time: Long = now, type: Int = 23, roomId: String = "r-1") =
         buildJsonObject {
             put("time", time)
             putJsonObject("fromUser") { put("userId", sender) }
-            val url = "orpheus://listenTogether?roomId=r-1&inviterId=" + inviter
+            val url = "orpheus://listenTogether?roomId=$roomId&inviterId=" + inviter
             put("msg", buildJsonObject {
                 put("type", type)
                 putJsonObject("generalMsg") {
@@ -64,5 +64,79 @@ class ListenTest {
     @Test fun reconnectDelayIsBounded() {
         assertEquals(2000L, ListenConfig.retry(0))
         assertEquals(ListenConfig.maxDelay, ListenConfig.retry(1000))
+    }
+
+    private val owner = Binding("chat", "assistant", "34", "12")
+    private val room = Room("room", "7", listOf(Member("12", ""), Member("34", "")))
+
+    @Test fun automaticRequiresExplicitOptInActiveOwnerAndFreshCard() {
+        val state = ListenState(peer = "12", binding = owner)
+        val invitation = findInvite(listOf(invite()), "12", now, emptySet())!!
+        val auto = state.copy(autoAccept = true)
+        assertTrue(auto.autoAllows(invitation, now))
+        for (no in listOf(state, auto.copy(peer = ""), auto.copy(peer = "56"), auto.copy(stopping = true),
+            auto.copy(binding = null), auto.copy(room = room))) assertFalse(no.autoAllows(invitation, now))
+        assertFalse(auto.autoAllows(invitation, now + ListenConfig.expiry + 1))
+        assertFalse(auto.autoAllows(invitation, now - 1))
+        assertFalse(auto.autoAllows(Invite("r", now, "56"), now))
+    }
+
+    @Test fun timeoutIdentifiesLastStageAndNetworkErrorsAreRedacted() {
+        var t = 0L
+        val logs = mutableListOf<String>()
+        val trace = ChannelTrace({ t }) { logs.add(it) }
+        assertEquals(Reception.Connecting, trace.status)
+        trace.step("端口就绪", "云信登录")
+        t += ListenConfig.connectTimeout
+        trace.failed(channelProblem(ChannelFault("连接超时")))
+        assertEquals(Reception.Retry, trace.status)
+        assertTrue(logs.last().contains("端口就绪") && logs.last().contains("云信登录") && logs.last().contains("30000ms"))
+        assertEquals("DNS 解析失败", channelProblem(java.net.UnknownHostException("secret")))
+        assertEquals("网络超时", channelProblem(java.net.SocketTimeoutException("secret")))
+        assertFalse(channelProblem(Exception("secret")).contains("secret"))
+        val retry = ChannelTrace({ t }) {}
+        retry.connected()
+        assertEquals(Reception.Live, retry.status)
+        retry.failed("断线")
+        assertEquals(Reception.Retry, retry.status)
+    }
+
+    @Test fun oldCallbacksCannotCrossReconnectStopOrSwitch() {
+        val gate = ChannelGate()
+        val state = ListenState(binding = owner, room = room)
+        val first = gate.advance()
+        assertTrue(gate.current(first, owner, room, state))
+        val retry = gate.advance()
+        assertFalse(gate.current(first, owner, room, state))
+        assertFalse(gate.current(retry, owner, room, state.copy(room = room.copy(id = "other"))))
+        assertFalse(gate.current(retry, owner, room, state.copy(stopping = true)))
+        assertFalse(gate.current(retry, owner, room, state.copy(binding = owner.copy())))
+        assertTrue(gate.current(retry, owner, room, state))
+    }
+
+    @Test fun historyReplayAndLiveCallbacksUseTheSameIdentity() {
+        fun packet(self: Boolean, history: Boolean) = buildJsonObject {
+            put("sender", if (self) "nim" else owner.peer)
+            put("self", self); put("history", history); put("time", now)
+            put("text", "message"); put("id", if (self) "x" else "y")
+        }.bubble(owner) { fail(it) }!!
+        var rows = listOf(Bubble("p", owner.uid, "message", now, Delivery.Pending))
+        for (h in listOf(true, false, true)) for (self in listOf(true,false))
+            rows = rows.received(packet(self,h), owner.uid)
+        assertEquals(listOf(owner.uid,owner.peer), rows.map { it.sender })
+        assertTrue(rows.all { it.remote })
+        assertNull(json("{}").bubble(owner) {})
+    }
+
+    @Test fun acceptedInvitationDoesNotResurfaceAnOlderRoom() {
+        val cards = listOf(invite(time = now - 100, roomId = "old"), invite())
+        assertNull(findInvite(cards, "12", now, setOf("r-1")))
+    }
+
+    @Test fun missingServerIdDoesNotDuplicateHistoryOrMergeDistinctRemoteIds() {
+        val a = Bubble("a", owner.peer, "same", now, Delivery.Received, remote = true)
+        val rows = listOf(a)
+        assertSame(rows, rows.received(a.copy(id = "fallback", fallbackId = true), owner.uid))
+        assertEquals(2, rows.received(a.copy(id = "b"), owner.uid).size)
     }
 }

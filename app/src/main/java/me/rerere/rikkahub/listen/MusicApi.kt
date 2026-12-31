@@ -34,8 +34,11 @@ internal object ListenConfig {
 
 internal class MusicFailure(val code: Int) : IOException()
 internal class Identity(val uid: String, val name: String, val avatar: String)
-internal class Invite(val id: String, val time: Long)
-internal data class Member(val uid: String, val name: String)
+internal class Invite(val id: String, val time: Long, val sender: String) {
+    fun allowed(binding: Binding, now: Long) = binding.peer == sender && binding.uid != sender &&
+        (sender.toLongOrNull() ?: 0) > 0 && now - time in 0..ListenConfig.expiry
+}
+internal data class Member(val uid: String, val name: String, val avatar: String = "")
 internal data class Room(val id: String, val chat: String, val members: List<Member>) {
     val canChat get() = ListenConfig.chatId.matches(chat)
     fun valid(self: String, peer: String) =
@@ -46,7 +49,7 @@ internal data class Room(val id: String, val chat: String, val members: List<Mem
 }
 internal data class Playback(
     val song: String, val status: String, val progress: Long?, val updated: Long,
-    val name: String = "", val artist: String = "", val duration: Long? = null
+    val name: String = "", val artist: String = "", val duration: Long? = null, val cover: String = ""
 )
 internal class NimLogin(val account: String, val token: String)
 internal fun JsonObject.str(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -66,9 +69,9 @@ internal fun findInvite(rows: List<JsonObject>, peer: String, now: Long, ignored
             require(link.contains("listenTogether", true) || link.contains("listen-together", true))
             val id = Regex("[?&]roomId=([\\w-]{1,128})(?:[&#]|$)").find(link)!!.groupValues[1]
             require(Regex("[?&]inviterId=(\\d+)(?:[&#]|$)").find(link)!!.groupValues[1] == peer)
-            Invite(id, time).takeUnless { id in ignored }
+            Invite(id, time, peer)
         }.getOrNull()
-    }.maxByOrNull { it.time }
+    }.maxByOrNull { it.time }?.takeUnless { it.id in ignored }
 
 internal suspend fun <T> Request.read(block: (Response) -> T): T = suspendCancellableCoroutine { cont ->
     val call = ListenConfig.http.newCall(this)
@@ -156,7 +159,7 @@ internal class MusicApi(private val device: String = CloudWire.device(), cookie:
         require(data.str("inRoom") == "true")
         val info = data.obj("roomInfo")
         return Room(info.str("roomId").also { require(it.isNotBlank()) }, info.str("chatRoomId"),
-            info.rows("roomUsers").map { Member(it.str("userId"), it.str("nickname")) })
+            info.rows("roomUsers").map { Member(it.str("userId"), it.str("nickname"), it.str("avatarUrl").replaceFirst("http://", "https://")) })
     }
 
     suspend fun playback(room: String): Playback {
@@ -171,7 +174,7 @@ internal class MusicApi(private val device: String = CloudWire.device(), cookie:
     suspend fun details(song: String): Playback {
         val s = request("v3/song/detail") { put("c", "[{\"id\":" + song.toLong() + "}]") }.rows("songs").first()
         return Playback(song, "", null, 0, s.str("name"), s.rows("ar").joinToString("、") { it.str("name") },
-            s.str("dt").toLongOrNull())
+            s.str("dt").toLongOrNull(), s.obj("al").str("picUrl").replaceFirst("http://", "https://"))
     }
 
     suspend fun heartbeat(room: String, p: Playback) {
