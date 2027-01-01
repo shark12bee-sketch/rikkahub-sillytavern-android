@@ -55,6 +55,7 @@ import kotlinx.serialization.json.put
 import me.rerere.ai.core.InputSchema
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.core.Tool
+import me.rerere.rikkahub.listen.mainChatPriority
 import me.rerere.ai.provider.BuiltInTools
 import me.rerere.ai.core.ReasoningLevel
 import me.rerere.ai.provider.Modality
@@ -1564,7 +1565,7 @@ class ChatService(
                     model = model,
                     useExternalWebSearch = useExternalWebSearch,
                 ),
-            ).onCompletion {
+            ).mainChatPriority().onCompletion {
                 // 取消前台服务；通知由 ChatNotificationManager 通过 AppEventBus 消费
                 fgJob?.cancel()
                 stopGenerationForeground()
@@ -1746,6 +1747,12 @@ class ChatService(
             }
         }.getOrDefault(emptyList())
         return buildList {
+            if ((!settings.huadengSettings.enableTavernMode || settings.huadengSettings.tavernModeKeepTools) &&
+                ModelAbility.TOOL in model.abilities && conversation.id == conversationId) {
+                val listening = KoinJavaComponent.get<me.rerere.rikkahub.listen.ListenSession>(
+                    me.rerere.rikkahub.listen.ListenSession::class.java)
+                listening.brain.tool(conversation)?.let { add(it) }
+            }
             // ── 酒馆模式：只保留最小可用工具面 ──
             // 实现见 buildTavernModeTools：插件工具保留（用户主动安装的能力，
             // 与 App 自带工作流性质不同），其余只留文件/搜索/抓取/计算器，

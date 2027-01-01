@@ -4,6 +4,7 @@ import java.net.URLEncoder
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.*
 
 class ListenTest {
     private val now = 1_000_000L
@@ -138,5 +139,77 @@ class ListenTest {
         val rows = listOf(a)
         assertSame(rows, rows.received(a.copy(id = "fallback", fallbackId = true), owner.uid))
         assertEquals(2, rows.received(a.copy(id = "b"), owner.uid).size)
+    }
+
+    @Test fun timelineRecalibratesWithoutResettingRepeatedCommands() {
+        val raw = Playback("7", "PLAY", 500, 0, duration = 30000)
+        val first = raw.calibrate(null, 1000)
+        val second = raw.calibrate(first, 6000)
+        assertEquals(6500L, second.position(7000))
+        assertEquals(30000L, second.position(50000))
+        val pause = Playback("7","PAUSE",1000,1).calibrate(second, 7500)
+        assertEquals(1000L, pause.position(10000))
+        assertEquals(12000L, pause.pollDelay(10000))
+        val seek = Playback("7","PLAY",25000,2).calibrate(pause, 10000)
+        assertEquals(26000L, seek.position(11000))
+        assertEquals(2000L, seek.pollDelay(11000))
+        assertNull(Playback("9","PLAY",null,3).calibrate(seek,12000).position(12500))
+    }
+
+    @Test fun lrcTimestampsOffsetRepeatedAndMissing() {
+        val lyrics = parseLrc("[offset:100]\n[00:02.5][00:03.05]B\n[00:01.123]A")
+        assertEquals(listOf(1023L,2400L,2950L), lyrics.map { it.ms })
+        assertEquals("B", lyrics.around(2500L,0,0).single().text)
+        assertEquals(3, lyrics.around(2500L,1,1).size)
+        assertTrue(lyrics.around(0L,1,1).isEmpty())
+        assertTrue(parseLrc("no timeline").isEmpty())
+    }
+
+    @Test fun structuredOutputAndSongVersions() {
+        val p = ListenPlan(timer = true, wake = true)
+        val answer = parseAnswer("""{"action":"reply","messages":["听到了","听到了"],"previousMessages":["很喜欢"],"nextWakeupSeconds":300}""",p,true)
+        assertEquals(listOf("听到了"), answer.select(Trigger.Reply,5))
+        assertEquals(listOf("很喜欢"), answer.select(Trigger.Song,1))
+        assertTrue(answer.select(Trigger.Song,2).isEmpty())
+        assertEquals(300, answer.wake)
+        assertTrue(parseAnswer("""{"action":"silent","messages":[]}""",p,false).messages.isEmpty())
+    }
+
+    @Test fun rejectsRawTextAndInternalControlContent() {
+        val p = ListenPlan()
+        for (bad in listOf("旁白","（笑）","*nod*","<think>hi","123456789012345678901","[工具]","customTag")) {
+            assertThrows(ListenError::class.java) {
+                parseAnswer("""{"action":"reply","messages":["ok","$bad"]}""",p,false,listOf("customTag"))
+            }
+        }
+        for (bad in listOf("你好","{}", """{"action":"reply","messages":[1]}""",
+            """{"action":"reply","messages":["a"],"nextWakeupSeconds":2}""",
+            """{"action":"reply","messages":["a"],"tools":[]}""")) {
+            assertThrows(ListenError::class.java) { parseAnswer(bad,p,false) }
+        }
+    }
+
+    @Test fun contextDefaultsIsolatedAndBounded() {
+        val p = ListenPlan()
+        assertFalse(p.ai || p.timer || p.greet || p.comment || ToolPreference().enabled)
+        assertTrue(p.books.isEmpty() && p.preset.isEmpty() && p.modes.isEmpty() && p.rpMode == "不携带")
+        assertEquals(listOf("abc","d"), listOf("old","abc","d").withinBudget(4) { it.length })
+        assertTrue(listOf("a","b").extendsPath(listOf("a")))
+        assertFalse(listOf("b","a").extendsPath(listOf("a")))
+        assertEquals("正文",cleanStory("<thinking>推理</thinking>正文```状态栏```"))
+        val record = ListenRecord(p.copy(model="test"),summary="摘要")
+        assertEquals(record,Json.decodeFromString<ListenRecord>(Json.encodeToString(ListenRecord.serializer(),record)))
+    }
+
+    @Test fun foregroundBeatsQueuedCompanion() = runBlocking {
+        val lane = ListenLane()
+        val seen = mutableListOf<String>()
+        val done = CompletableDeferred<Unit>()
+        val job = launch(start = CoroutineStart.UNDISPATCHED) { lane.secondary { done.await() } }
+        val queued = launch(start = CoroutineStart.UNDISPATCHED) { lane.secondary { seen.add("queued") } }
+        val main = launch(start = CoroutineStart.UNDISPATCHED) { lane.main { seen.add("main") } }
+        done.complete(Unit)
+        joinAll(job,queued,main)
+        assertEquals(listOf("main","queued"), seen)
     }
 }

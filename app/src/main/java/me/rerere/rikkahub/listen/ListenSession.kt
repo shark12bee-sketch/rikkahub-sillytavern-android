@@ -2,6 +2,8 @@ package me.rerere.rikkahub.listen
 
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
+import kotlinx.coroutines.channels.Channel
 import android.os.SystemClock
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -14,12 +16,15 @@ import kotlinx.serialization.json.JsonObject
 /** All state transitions are confined to Main. A service owns exactly one bound session. */
 internal class ListenSession(private val app: Context) {
     private val store = ListenStore(app)
+    private val lyrics = LocalLyrics(app.noBackupFilesDir)
+    private var refresh: Channel<Unit>? = null
     private val accountScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val mutable = MutableStateFlow(ListenState())
     val state = mutable.asStateFlow()
     private var s: ListenState
         get() = mutable.value
         set(value) { mutable.value = value }
+    val brain = ListenBrain(app, accountScope, this, ::log)
     private val stream = MutableSharedFlow<ListenEvent>(extraBufferCapacity = 64)
     val events = stream.asSharedFlow()
     private var api: MusicApi? = null
@@ -37,6 +42,7 @@ internal class ListenSession(private val app: Context) {
 
     private fun event(signal: ListenSignal, msg: Bubble? = null) {
         val b = s.binding ?: return
+        brain.accept(signal, msg)
         stream.tryEmit(ListenEvent(signal, b, s.room?.id, s.playback, s.status, s.connected, msg))
     }
 
@@ -178,6 +184,7 @@ internal class ListenSession(private val app: Context) {
     fun start(conversation: String, assistant: String) {
         val self = s.account ?: return
         if (s.busy || s.binding != null || s.peer == self.uid || (s.peer.toLongOrNull() ?: 0) <= 0) return
+        if (!brain.consume(ListenKey(conversation, assistant))) { log("请先检阅一起听设置"); return }
         s = s.copy(binding = Binding(conversation, assistant, self.uid, s.peer), bubbles = emptyList())
         status("正在启动监听")
         try {
@@ -215,7 +222,7 @@ internal class ListenSession(private val app: Context) {
 
     private suspend fun poll(client: MusicApi, b: Binding) = coroutineScope {
         var attempts = 0
-        var lastPulse = -ListenConfig.pulse
+        var music: Job? = null
         var misses = 0
         var missesAfterAccept = 0
         while (isActive) {
@@ -272,6 +279,7 @@ internal class ListenSession(private val app: Context) {
                         if (handled.add(room.id)) persist(client)
                         joining = null
                         log("房间成员验证通过")
+                        brain.begin(b, room)
                         event(ListenSignal.RoomJoined)
                     }
                     if (room.chat != s.room?.chat) { stopChannel() }
@@ -279,32 +287,8 @@ internal class ListenSession(private val app: Context) {
                     if (room.canChat && channel?.isActive != true) {
                         channel = launch { receive(client, b, room) }
                     }
-                    val p = client.playback(room.id)
-                    val old = s.playback
-                    val changed = old?.song != p.song
-                    val meta = if (!changed && old.name.isNotBlank()) old else null
-                    s = s.copy(playback = p.copy(name = meta?.name.orEmpty(), artist = meta?.artist.orEmpty(), cover = meta?.cover.orEmpty(), duration = meta?.duration))
-                    if (changed && p.song.isNotEmpty()) {
-                        log("歌曲变化")
-                        event(ListenSignal.TrackChanged)
-                    }
-                    if (old?.status != p.status) event(ListenSignal.PlaybackStateChanged)
-                    if (SystemClock.elapsedRealtime() - lastPulse >= ListenConfig.pulse) {
-                        client.heartbeat(room.id, p)
-                        lastPulse = SystemClock.elapsedRealtime()
-                        log("心跳已确认")
-                    }
+                    if (music == null) music = launch { followMusic(client, b, room.id) }
                     status(if (!room.canChat) "已入房，聊天室 ID 不可用" else "已入房")
-                    if (meta == null && p.song.isNotEmpty()) {
-                        try {
-                            val detail = client.details(p.song)
-                            s = s.copy(playback = p.copy(name = detail.name, artist = detail.artist, cover = detail.cover, duration = detail.duration))
-                        } catch (e: Exception) {
-                            ensureActive()
-                            if (expired(e)) throw e
-                            log("歌曲详情暂不可用")
-                        }
-                    }
                 }
                 attempts = 0
                 delay(if (room == null) ListenConfig.inboxPoll else ListenConfig.roomPoll)
@@ -315,7 +299,94 @@ internal class ListenSession(private val app: Context) {
                 delay(ListenConfig.retry(attempts++))
             }
         }
+        music?.cancelAndJoin()
         stopChannel()
+    }
+
+    fun importLyrics(song: String, uri: Uri) {
+        accountScope.launch {
+            try {
+                val lines = withContext(Dispatchers.IO) {
+                    val bytes = app.contentResolver.openInputStream(uri)!!.buffered().use { input ->
+                        val buf = ByteArray(512 * 1024 + 1)
+                        var size = 0
+                        while (size < buf.size) {
+                            val n = input.read(buf, size, buf.size - size)
+                            if (n <= 0) break
+                            size += n
+                        }
+                        buf.copyOf(size)
+                    }
+                    lyrics.save(song, bytes)
+                }
+                if (s.playback?.song == song) s = s.copy(lyrics = lines)
+                log("已保存本地歌词")
+            } catch (_: Exception) { log("歌词导入失败，请选择 512 KB 内的 UTF-8 时间轴 LRC") }
+        }
+    }
+
+    private suspend fun followMusic(client: MusicApi, b: Binding, id: String) = coroutineScope {
+        val wake = Channel<Unit>(Channel.CONFLATED)
+        refresh = wake
+        launch {
+            state.first { it.playback != null }
+            while (isActive) {
+                try {
+                    val p = s.playback ?: break
+                    client.heartbeat(id, p.copy(progress = p.position(SystemClock.elapsedRealtime())))
+                    log("心跳已确认")
+                } catch (e: Exception) {
+                    ensureActive()
+                    log("心跳未确认 · " + problem(e))
+                }
+                delay(ListenConfig.pulse)
+            }
+        }
+        var failures = 0
+        var metadata: Job? = null
+        try {
+            while (isActive && s.binding === b && s.room?.id == id) {
+                val wait = try {
+                    val sample = client.playback(id)
+                    val old = s.playback
+                    val now = SystemClock.elapsedRealtime()
+                    val current = sample.calibrate(old, now)
+                    val changed = old?.song != current.song
+                    s = s.copy(playback = current, lyrics = if (changed) emptyList() else s.lyrics)
+                    if (changed) {
+                        metadata?.cancel()
+                        if (current.song.isNotBlank()) {
+                            log("歌曲变化")
+                            event(ListenSignal.TrackChanged)
+                        }
+                    }
+                    if (old?.status != current.status) event(ListenSignal.PlaybackStateChanged)
+                    if (current.song.isNotBlank() && current.name.isBlank() && metadata?.isActive != true) {
+                        metadata = launch {
+                            val lines = withContext(Dispatchers.IO) { lyrics.load(current.song) }
+                            if (s.lyrics.isEmpty()) s = s.copy(lyrics = lines)
+                            try {
+                                val detail = client.details(current.song)
+                                val latest = s.playback ?: return@launch
+                                if (latest.song == current.song) s = s.copy(playback = latest.copy(
+                                    name = detail.name, artist = detail.artist, cover = detail.cover, duration = detail.duration))
+                            } catch (_: Exception) { ensureActive(); log("歌曲详情暂不可用") }
+                        }
+                    }
+                    failures = 0
+                    wake.tryReceive()
+                    current.pollDelay(now)
+                } catch (e: Exception) {
+                    ensureActive()
+                    log("播放状态同步失败 · " + problem(e))
+                    ListenConfig.retry(failures++)
+                }
+                if (failures > 0) delay(wait) else withTimeoutOrNull(wait) { wake.receive() }
+            }
+        } finally {
+            if (refresh === wake) refresh = null
+            wake.close()
+        }
     }
 
     private suspend fun stopChannel() {
@@ -379,7 +450,10 @@ internal class ListenSession(private val app: Context) {
         val next = s.bubbles.received(msg, b.uid)
         if (next === s.bubbles) return
         s = s.copy(bubbles = next)
-        if (data.str("history") != "true" && msg.sender == b.peer) event(ListenSignal.UserMessageReceived, msg)
+        if (data.str("history") != "true" && msg.sender == b.peer) {
+            event(ListenSignal.UserMessageReceived, msg)
+            if (SystemClock.elapsedRealtime() - (s.playback?.checked ?: 0) > 3500L) refresh?.trySend(Unit)
+        }
     }
 
     fun send(text: String, owner: Binding?, expected: Room?): Boolean {
@@ -393,32 +467,44 @@ internal class ListenSession(private val app: Context) {
             log("已拦截重复发送")
             return false
         }
-        val local = Bubble(UUID.randomUUID().toString(), b.uid, text, now, Delivery.Pending)
-        s = s.copy(bubbles = (s.bubbles + local).takeLast(200))
-        sending = accountScope.launch {
-            val success = try {
-                val fresh = client.status()
-                require(fresh?.confirms(room, b) == true)
-                client.send(room, text)
-                true
-            } catch (e: Exception) {
-                ensureActive()
-                false
-            }
-            s = s.copy(bubbles = s.bubbles.map {
-                if (it.id == local.id) it.copy(delivery = if (success) Delivery.Sent else Delivery.Failed) else it
-            })
-            log(when {
-                success -> "发送接口已确认"
-                s.bubbles.any { it.id == local.id } -> "发送未确认，未自动重发"
-                else -> "发送接口未确认，请核对聊天室记录"
-            })
-        }
+        sending = accountScope.launch { deliver(client, text, b, room) { true } }
         return true
+    }
+
+    suspend fun sendReply(text: String, b: Binding, room: Room, valid: () -> Boolean): Boolean {
+        sending?.join()
+        if (!valid() || !room.canChat || text.isBlank() || text.length > ListenConfig.maxText) return false
+        return deliver(api ?: return false, text, b, room, valid)
+    }
+
+    private suspend fun deliver(client: MusicApi, text: String, b: Binding, room: Room, valid: () -> Boolean): Boolean {
+        val local = Bubble(UUID.randomUUID().toString(), b.uid, text, System.currentTimeMillis(), Delivery.Pending)
+        s = s.copy(bubbles = (s.bubbles + local).takeLast(200))
+        var sent = false
+        try {
+            val fresh = client.status()
+            currentCoroutineContext().ensureActive()
+            require(fresh?.confirms(room, b) == true && s.binding === b && !s.stopping &&
+                s.room?.confirms(room, b) == true && valid())
+            client.send(room, text)
+            sent = true
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+        } finally {
+            if (s.binding === b) {
+                s = s.copy(bubbles = s.bubbles.map {
+                    if (it.id == local.id) it.copy(delivery = if (sent) Delivery.Sent else Delivery.Failed) else it
+                })
+                if (sent) event(ListenSignal.OwnMessageConfirmed, local.copy(delivery = Delivery.Sent))
+                log(if (sent) "发送接口已确认" else "发送未确认，未自动重发")
+            }
+        }
+        return sent
     }
 
     fun stop() {
         if (s.binding == null || s.stopping) return
+        brain.end()
         s = s.copy(stopping = true)
         status("正在停止")
         sending?.cancel()
@@ -463,10 +549,11 @@ internal class ListenSession(private val app: Context) {
         attemptJob = null
         accept = null
         joining = null
+        brain.end()
         if (s.room != null) event(ListenSignal.RoomExited)
         status(label)
         s = s.copy(binding = null, reception = Reception.Idle, stopping = false, room = null, invite = null,
-            playback = null, bubbles = emptyList())
+            playback = null, lyrics = emptyList(), bubbles = emptyList())
         running = null
     }
 }

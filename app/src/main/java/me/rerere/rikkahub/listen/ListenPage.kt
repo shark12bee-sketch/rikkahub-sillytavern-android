@@ -43,7 +43,7 @@ import org.koin.compose.koinInject
 
 private fun clock(t: Long) = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date(t))
 private fun duration(ms: Long?) = if (ms == null) "--:--" else "%d:%02d".format(ms / 60000, ms / 1000 % 60)
-private enum class Panel(val title: String) { Home("网易云一起听"), Settings("陪听设置"), Logs("连接详情") }
+private enum class Panel(val title: String) { Home("网易云一起听"), Review("准备与检阅"), Context("提示词与上下文"), Settings("陪听设置"), Logs("连接详情") }
 
 @Composable
 internal fun ListenPage(conversation: String, assistant: String, close: () -> Unit) {
@@ -53,6 +53,14 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
     val owner = state.binding
     val mine = owner == null || (owner.conversation == conversation && owner.assistant == assistant)
     val target = state.room
+    val key = remember(conversation, assistant) { ListenKey(conversation, assistant) }
+    val review by session.brain.review.collectAsStateWithLifecycle()
+    var importing by remember { mutableStateOf<String?>(null) }
+    val lrc = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        importing?.let { if (uri != null) session.importLyrics(it, uri) }
+        importing = null
+    }
+    LaunchedEffect(key, owner) { if (owner == null) session.brain.open(key) }
     var panel by remember(conversation, assistant) { mutableStateOf(Panel.Home) }
     var more by remember { mutableStateOf(false) }
     var confirm by remember(owner, target?.id, target?.chat) { mutableStateOf(false) }
@@ -63,7 +71,7 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
     }
     LaunchedEffect(session) { session.restore() }
     DisposableEffect(session) { onDispose { session.cancelScan() } }
-    val back: () -> Unit = { if (panel == Panel.Home) close() else panel = Panel.Home }
+    val back: () -> Unit = { if (panel == Panel.Home) close() else panel = if (panel == Panel.Context) Panel.Review else Panel.Home }
     Dialog(onDismissRequest = back, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         Scaffold(
             modifier = Modifier.fillMaxSize().imePadding(),
@@ -78,6 +86,13 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                                 IconButton(onClick = { more = true }) { Icon(HugeIcons.MoreVertical, "更多操作") }
                                 DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
                                     DropdownMenuItem({ Text("连接详情与日志") }, { more = false; panel = Panel.Logs })
+                                    state.playback?.let { track ->
+                                        DropdownMenuItem({ Text("导入这首歌的 LRC") }, {
+                                            more = false
+                                            importing = track.song
+                                            lrc.launch(arrayOf("*/*"))
+                                        })
+                                    }
                                     if (target?.canChat == true) DropdownMenuItem({ Text("重新连接聊天室") },
                                         { more = false; session.reconnect() })
                                     if (owner != null) DropdownMenuItem({ Text("停止监听") }, { more = false; session.stop() })
@@ -95,11 +110,27 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                     panel == Panel.Logs -> Diagnostics(state, session)
                     panel == Panel.Settings -> AccountSettings(state, session)
                     target != null && owner != null -> RoomView(state, target, owner, session)
-                    else -> Lobby(state, session, denied) {
-                        if (Build.VERSION.SDK_INT >= 33 &&
-                            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                        ) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        else session.start(conversation, assistant)
+                    panel == Panel.Review || panel == Panel.Context -> {
+                        val r = review
+                        if (r == null || r.key != key) {
+                            Text("无法读取当前对话，或其他对话正在准备。")
+                            TextButton({ session.brain.open(key) }) { Text("重新读取") }
+                        } else Preparation(session.brain, r, state, panel == Panel.Context,
+                            configure = { panel = Panel.Context }, back = back,
+                            cancel = { session.brain.cancel(); panel = Panel.Home }) {
+                            panel = Panel.Home
+                            if (Build.VERSION.SDK_INT >= 33 &&
+                                context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                            ) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+                            else session.start(conversation, assistant)
+                        }
+                    }
+                    else -> {
+                        if (owner == null && (state.account == null || review?.pending == true))
+                            TextButton({ session.brain.open(key); panel = Panel.Review }) {
+                                Text(review?.takeIf { it.key == key }?.status?.ifEmpty { null } ?: "准备与检阅 · 提示词设置")
+                            }
+                        Lobby(state, session, denied) { session.brain.open(key); panel = Panel.Review }
                     }
                 }
             }
@@ -184,7 +215,7 @@ private fun Lobby(s: ListenState, session: ListenSession, denied: Boolean, start
                 }
             }
             if (s.status != "未监听") Text(s.status, style = MaterialTheme.typography.bodyMedium)
-            Button(start, Modifier.fillMaxWidth(), enabled = valid && !s.busy) { Text("开始监听邀请") }
+            Button(start, Modifier.fillMaxWidth(), enabled = valid && !s.busy) { Text("准备一起听") }
         } else {
             Text(s.status, style = MaterialTheme.typography.titleMedium)
             Text("UID ${s.peer} · " + if (s.autoAccept) "自动接受" else "手动确认")
@@ -246,7 +277,30 @@ private fun ColumnScope.RoomView(s: ListenState, room: Room, owner: Binding, ses
                 Text(name, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
         }
-        Song(s.playback)
+        s.playback?.let { track ->
+            val ms by produceState(track.position(android.os.SystemClock.elapsedRealtime()), track) {
+                do {
+                    value = track.position(android.os.SystemClock.elapsedRealtime())
+                    if (!track.playing || value == null || value == track.duration) break
+                    kotlinx.coroutines.delay(500)
+                } while (true)
+            }
+            Song(track.copy(progress = ms))
+            if (s.lyrics.isNotEmpty()) {
+                var expanded by remember(track.song) { mutableStateOf(false) }
+                val line = s.lyrics.around(ms, 0, 0).firstOrNull()
+                TextButton({ expanded = !expanded }, Modifier.fillMaxWidth()) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        if (line == null) Text("歌词 · 等待时间轴")
+                        else if (!expanded) Text(line.text, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        else s.lyrics.around(ms, 1, 1).forEach {
+                            Text(it.text, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                                color = if (it == line) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            }
+        }
     }
     if (s.reception == Reception.Retry && room.canChat) {
         TextButton(session::reconnect, Modifier.align(Alignment.CenterHorizontally)) { Text("气泡连接失败 · 重试") }
@@ -292,6 +346,8 @@ private fun ColumnScope.RoomView(s: ListenState, room: Room, owner: Binding, ses
 
 @Composable
 private fun Diagnostics(s: ListenState, session: ListenSession) {
+    val stats by session.brain.stats.collectAsStateWithLifecycle()
+    Text("本次模型请求 ${stats.requests} 次 · 用量 ${stats.tokens ?: "未报告"}")
     val context = LocalContext.current
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(s.status, style = MaterialTheme.typography.titleMedium)

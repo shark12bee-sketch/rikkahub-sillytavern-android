@@ -49,7 +49,9 @@ internal data class Room(val id: String, val chat: String, val members: List<Mem
 }
 internal data class Playback(
     val song: String, val status: String, val progress: Long?, val updated: Long,
-    val name: String = "", val artist: String = "", val duration: Long? = null, val cover: String = ""
+    val name: String = "", val artist: String = "", val duration: Long? = null, val cover: String = "",
+    val sequence: String = "", val reported: Long? = progress,
+    val anchor: Long = 0L, val checked: Long = 0L
 )
 internal class NimLogin(val account: String, val token: String)
 internal fun JsonObject.str(key: String) = (get(key) as? JsonPrimitive)?.contentOrNull.orEmpty()
@@ -168,7 +170,7 @@ internal class MusicApi(private val device: String = CloudWire.device(), cookie:
         val song = listOf(c.str("targetSongId"), c.str("formerSongId"))
             .firstOrNull { (it.toLongOrNull() ?: 0) > 0 }.orEmpty()
         return Playback(song, c.str("playStatus"), c.str("progress").toLongOrNull()?.takeIf { it >= 0 },
-            System.currentTimeMillis())
+            System.currentTimeMillis(), sequence = c.str("clientSeq"))
     }
 
     suspend fun details(song: String): Playback {

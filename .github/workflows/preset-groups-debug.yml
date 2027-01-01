@@ -30,11 +30,11 @@ jobs:
           ./gradlew :app:testDebugUnitTest --tests me.rerere.rikkahub.listen.ListenTest :app:assembleDebug -x :web:buildWebUi --stacktrace
           grep '<testsuite ' app/build/test-results/testDebugUnitTest/TEST-me.rerere.rikkahub.listen.ListenTest.xml
           mkdir -p trial-apk
-          cp app/build/outputs/apk/debug/app-debug.apk trial-apk/huadeng-3.4.0-listen-room-v2-debug.apk
+          cp app/build/outputs/apk/debug/app-debug.apk trial-apk/huadeng-3.4.0-listen-ai-debug.apk
           sha256sum trial-apk/*.apk > trial-apk/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: huadeng-listen-room-v2-debug
+          name: huadeng-listen-ai-debug
           path: trial-apk/
           if-no-files-found: error

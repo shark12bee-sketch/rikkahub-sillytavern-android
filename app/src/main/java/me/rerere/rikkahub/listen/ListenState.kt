@@ -7,7 +7,7 @@ internal data class Bubble(
     val remote: Boolean = false, val fallbackId: Boolean = false,
 )
 internal enum class ListenSignal {
-    RoomJoined, RoomExited, TrackChanged, PlaybackStateChanged, UserMessageReceived, ConnectionChanged, ScheduledWakeup
+    RoomJoined, RoomExited, TrackChanged, PlaybackStateChanged, UserMessageReceived, OwnMessageConfirmed, ConnectionChanged, ScheduledWakeup
 }
 internal data class ListenEvent(
     val signal: ListenSignal, val binding: Binding, val roomId: String?, val playback: Playback?,
@@ -25,6 +25,7 @@ internal data class ListenState(
     val invite: Invite? = null,
     val room: Room? = null,
     val playback: Playback? = null,
+    val lyrics: List<Lyric> = emptyList(),
     val reception: Reception = Reception.Idle,
     val autoAccept: Boolean = false,
     val stopping: Boolean = false,
