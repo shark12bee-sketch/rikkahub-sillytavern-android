@@ -56,6 +56,28 @@ internal class ListenBrain(
     private var active: RoomInteraction? = null
     private var ticket = 0
     private var approved: ListenKey? = null
+    private var retained: Uuid? = null
+
+    // Keep the original RP branch available across navigation and background service work.
+    private fun retain(key: ListenKey) {
+        check(retained == null)
+        val id = Uuid.parse(key.chat)
+        chat.addConversationReference(id)
+        retained = id
+    }
+
+    private fun release() {
+        retained?.let { chat.removeConversationReference(it) }
+        retained = null
+    }
+
+    private fun onConversation(key: ListenKey, block: suspend CoroutineScope.() -> Unit): Job {
+        val id = Uuid.parse(key.chat)
+        chat.addConversationReference(id)
+        return scope.launch(block = block).also { job ->
+            job.invokeOnCompletion { chat.removeConversationReference(id) }
+        }
+    }
 
     private suspend fun <T> storage(block: ListenArchive.() -> T) = io.withLock {
         withContext(Dispatchers.IO) { archive.block() }
@@ -93,7 +115,7 @@ internal class ListenBrain(
         val key = ListenKey(v.chat, v.role)
         val exit = p.exit
         updateVisit(v.copy(state = "总结中"))
-        scope.launch {
+        onConversation(key) {
             try {
                 val c = conversation(key)
                 guard(c.assistantId.toString() == key.role && c.id.toString() == key.chat, "对话不可用")
@@ -201,7 +223,7 @@ internal class ListenBrain(
 
     fun save(r: Review, summaryEdited: Boolean = false, explicit: Boolean = false) {
         if (state.value?.key != r.key || r.busy || !matches(r.key, r.record)) return
-        val record = if (summaryEdited) r.record.copy(summaryPath = conversation(r.key).branch()) else r.record
+        val record = if (summaryEdited) r.record.copy(summaryPath = conversation(r.key).branch(), summarySource = "手动编辑") else r.record
         val role = r.profile?.copy(plan = record.plan, tool = r.tool, savedAt = if (explicit) System.currentTimeMillis() else r.profile.savedAt)
         state.value = r.copy(record = record, profile = role, failure = null, status = "已保存")
         persist(r.key, record, r.tool)
@@ -227,7 +249,9 @@ internal class ListenBrain(
     fun consume(key: ListenKey): Boolean {
         if (approved != key || visits.value.any { it.ended == null && it.chat == key.chat && it.role == key.role }) return false
         approved = null
-        return cache[key]?.let { matches(key, it) } == true
+        if (cache[key]?.let { matches(key, it) } != true) return false
+        retain(key)
+        return true
     }
 
     suspend fun tool(c: Conversation): Tool? {
@@ -253,7 +277,7 @@ internal class ListenBrain(
         if (state.value?.let { it.pending && it.key == key && matches(key,it.record) } == true) return "已有待检阅任务，尚未入房。"
         val cutoff = conversation(key)
         val mark = ++ticket
-        preparing = scope.launch {
+        preparing = onConversation(key) {
             try {
                 val record = load(key, cutoff)
                 val profile = storage { profile(key.role) }
@@ -261,7 +285,7 @@ internal class ListenBrain(
                     busy = true, pending = true, status = "本轮回复结束后整理剧情")
                 if (record.awaitingReview) {
                     state.value = r.copy(busy = false, status = "等待检阅")
-                    return@launch
+                    return@onConversation
                 }
                 state.value = r
                 bindAccount()
@@ -287,7 +311,7 @@ internal class ListenBrain(
         val snapshot = conversation(r.key)
         val mark = ++ticket
         state.value = r.copy(busy = true, status = "正在整理剧情", failure = null)
-        preparing = scope.launch {
+        preparing = onConversation(r.key) {
             try { summarize(r, snapshot, extra, mark) }
             catch (e: Exception) { ensureActive(); preparationError(r.key, e) }
         }
@@ -295,7 +319,7 @@ internal class ListenBrain(
 
     private fun preparationError(key: ListenKey, e: Exception) {
         val reason = summaryFailure(e)
-        log(reason)
+        log("剧情总结失败 · $reason")
         state.value?.takeIf { it.key == key }?.let {
             state.value = it.copy(status = "", failure = reason, busy = false)
         }
@@ -317,15 +341,15 @@ internal class ListenBrain(
             complete(c, req, false, valid = { matches(r.key, rec) }) {}
         } catch (e: Exception) {
             currentCoroutineContext().ensureActive()
-            throw ListenError(summaryFailure(e, modelStage = true))
+            throw ListenError("模型请求阶段 · " + summaryFailure(e, modelStage = true))
         }
         val cleaned = cleanSummary(text, settings.value.displaySetting.customThought)
         log("总结响应 · 可见正文 ${text.length} 字符 · 清理后 ${cleaned.length} 字符")
-        guard(cleaned.isNotBlank(), if (text.isBlank()) "模型未返回正文，请检查模型和输出上限"
-            else "清理后摘要为空，请让模型直接输出纯文字")
+        guard(cleaned.isNotBlank(), if (text.isBlank()) "提取阶段没有可见正文，请检查模型及输出上限"
+            else "清理阶段没有保留正文（原正文 ${text.length} 字符），请检查推理标签和模型输出")
         if (mark != ticket) return
         guard(matches(r.key, rec), "分支已变化，结果未采用")
-        val output = rec.copy(summary = cleaned, summaryPath = c.branch())
+        val output = rec.copy(summary = cleaned, summaryPath = c.branch(), summarySource = req.summarySource(c))
         state.value = r.copy(record = output, busy = false, status = "摘要已更新，等待检阅", failure = null)
         persist(r.key, output)
     }
@@ -426,6 +450,7 @@ internal class ListenBrain(
         pause()
         timeline?.let { updateVisit(it.value.copy(state = "待恢复")) }
         timeline = null
+        release()
         lastRequest.value = null
     }
 
@@ -433,6 +458,7 @@ internal class ListenBrain(
         val key = ListenKey(v.chat,v.role)
         if (timeline != null || v.ended != null || !v.paused || state.value?.key != key ||
             !v.belongs(key,conversation(key).branch()) || visits.value.none { it == v }) return false
+        retain(key)
         timeline = Timeline(v)
         visits.value = visits.value.filterNot { it.id == v.id }
         return true
@@ -473,18 +499,22 @@ internal class ListenBrain(
         active = null
         lastRequest.value = null
         state.value = null
-        val ended = t?.finish(reason, SystemClock.elapsedRealtime(), System.currentTimeMillis()) ?: return false
+        val ended = t?.finish(reason, SystemClock.elapsedRealtime(), System.currentTimeMillis())
+        if (ended == null) { release(); return false }
         val key = ListenKey(ended.chat,ended.role)
         val plan = cache[key]?.plan
         val sameBranch = matches(key, ListenRecord(path = ended.path))
         val frozen = if (sameBranch) ended.copy(path = conversation(key).branch()) else ended
         updateVisit(frozen)
-        if (plan != null && plan.exit.mode != "仅保存记录") scope.launch {
-            io.withLock { }
+        if (plan != null && plan.exit.mode != "仅保存记录") onConversation(key) {
             val automatic = sameBranch && ended.path == frozen.path &&
                 chat.getGenerationJobStateFlow(Uuid.parse(key.chat)).first()?.isActive != true
-            summarizeVisit(frozen, plan, automatic)
+            // The queued archive write must have succeeded before starting any model work.
+            val saved = runCatching { storage { visit(frozen.id) } }.getOrNull()
+            if (saved == frozen) summarizeVisit(saved, plan, automatic)
+            else log("未能确认归档，已跳过离房总结")
         }
+        release()
         return true
     }
     fun accept(signal: ListenSignal, message: Bubble? = null) {

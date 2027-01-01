@@ -281,7 +281,7 @@ private fun Song(p: Playback?) {
 }
 
 @Composable
-private fun ColumnScope.RoomView(s: ListenState, room: Room, owner: Binding, session: ListenSession) {
+internal fun ColumnScope.RoomView(s: ListenState, room: Room, owner: Binding, session: ListenSession) {
     val list = rememberLazyListState()
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     if (!keyboard) {

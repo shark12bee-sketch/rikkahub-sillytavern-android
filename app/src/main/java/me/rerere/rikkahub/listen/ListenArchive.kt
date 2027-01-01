@@ -14,7 +14,7 @@ internal data class RolePlan(
 )
 
 @Serializable
-internal data class Story(val path: List<String>, val text: String, val summaryPath: List<String>, val pending: Boolean = false)
+internal data class Story(val path: List<String>, val text: String, val summaryPath: List<String>, val pending: Boolean = false, val source: String = "")
 
 @Serializable
 internal data class TrackVisit(
@@ -190,10 +190,11 @@ internal class ListenArchive(private val root: File) {
     }
     fun load(key: ListenKey, path: List<String>, plan: ListenPlan): ListenRecord {
         val story = stories(key).asReversed().firstOrNull { path.extendsPath(it.path) && path.extendsPath(it.summaryPath) }
-        return ListenRecord(plan,story?.text.orEmpty(),path,story?.summaryPath.orEmpty(), awaitingReview = story?.pending == true)
+        return ListenRecord(plan,story?.text.orEmpty(),path,story?.summaryPath.orEmpty(), awaitingReview = story?.pending == true,
+            summarySource = story?.source.orEmpty())
     }
     fun saveStory(key: ListenKey, record: ListenRecord, pending: Boolean) {
-        val item = Story(record.path,record.summary,record.summaryPath,pending)
+        val item = Story(record.path,record.summary,record.summaryPath,pending,record.summarySource)
         val all = stories(key).filterNot { it.path == item.path }.map {
             if (it.pending && item.path.extendsPath(it.path)) it.copy(pending = false) else it
         } + item

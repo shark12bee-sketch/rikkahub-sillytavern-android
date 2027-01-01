@@ -525,8 +525,12 @@ internal class ListenSession(private val app: Context) {
         if (!s.paused && data.str("history") != "true" && msg.sender == b.peer) {
             event(ListenSignal.UserMessageReceived, msg)
             if (SystemClock.elapsedRealtime() - (s.playback?.checked ?: 0) > 3500L) refresh?.trySend(Unit)
-        } else if (echo != null) brain.confirmEcho(echo.id, msg)
-        else brain.accept(ListenSignal.ConnectionChanged, msg)
+        } else when {
+            echo != null -> brain.confirmEcho(echo.id, msg)
+            data.str("history") == "true" -> brain.accept(ListenSignal.ConnectionChanged, msg)
+            else -> brain.accept(if (msg.sender == b.uid) ListenSignal.OwnMessageConfirmed
+                else ListenSignal.UserMessageReceived, msg)
+        }
     }
 
     suspend fun sendReply(text: String, b: Binding, room: Room, valid: () -> Boolean): Boolean {

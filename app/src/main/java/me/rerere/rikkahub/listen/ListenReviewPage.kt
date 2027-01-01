@@ -302,30 +302,30 @@ internal fun ColumnScope.ReviewContent(
             }
             PlanEditor(p, s, models) { p = it }
             if (state.binding == null) {
-            GroupTitle("网易云账号")
-            Group {
-                Section("账号与邀请", HugeIcons.UserCircle, state.account?.name ?: "未登录", first = true) {
-                    if (state.account != null) {
-                        OutlinedTextField(peer, { input ->
-                            if (input.length <= 20 && input.all { it in '0'..'9' } && input != peer) {
-                                peer = input
-                                auto = false
-                            }
-                        }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("主账号 UID") },
-                            isError = peer.isNotEmpty() && !validPeer, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
-                        if (validPeer) Toggle("自动接受该账号的邀请", auto) { auto = it }
-                        else Caption("请填写有效的主账号 UID，不能与陪听账号相同。")
+                GroupTitle("网易云账号")
+                Group {
+                    Section("账号与邀请", HugeIcons.UserCircle, state.account?.name ?: "未登录", first = true) {
+                        if (state.account != null) {
+                            OutlinedTextField(peer, { input ->
+                                if (input.length <= 20 && input.all { it in '0'..'9' } && input != peer) {
+                                    peer = input
+                                    auto = false
+                                }
+                            }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("主账号 UID") },
+                                isError = peer.isNotEmpty() && !validPeer, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                            if (validPeer) Toggle("自动接受该账号的邀请", auto) { auto = it }
+                            else Caption("请填写有效的主账号 UID，不能与陪听账号相同。")
+                        }
+                        Caption(state.accountStatus)
+                        Login(state, session, secondary = true)
+                        if (state.account != null) Action("退出登录", enabled = !state.busy) { session.logout() }
                     }
-                    Caption(state.accountStatus)
-                    Login(state, session, secondary = true)
-                    if (state.account != null) Action("退出登录", enabled = !state.busy) { session.logout() }
                 }
             }
         }
-            }
         if (!valid) Text("请检查时间区间、楼层和正则表达式。", color = MaterialTheme.colorScheme.error)
         Primary("保存设置", Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            valid && !r.busy && !state.busy && (state.account == null || peer.isEmpty() || validPeer)) {
+            valid && !r.busy && !state.busy && (state.binding != null || state.account == null || peer.isEmpty() || validPeer)) {
             brain.save(r.copy(record = rec.copy(plan = p), tool = tool), explicit = true)
             if (state.binding == null && state.account != null && (peer != state.peer || auto != state.autoAccept))
                 session.saveInvitation(peer, auto)
@@ -383,6 +383,7 @@ internal fun ColumnScope.ReviewContent(
                 }
                 if (plan.useSummary) {
                     Caption("${modelLabel(true)}  ·  $range")
+                    if (rec.summary.isNotBlank() && rec.summarySource.isNotEmpty()) Caption(rec.summarySource)
                     if (rec.summary.isNotBlank() && path != rec.summaryPath)
                         Caption("摘要对应第 ${rec.summaryPath.size} 条消息，对话已更新。")
                     OutlinedTextField(summary, { summary = it }, Modifier.fillMaxWidth(), enabled = !r.busy,
@@ -431,6 +432,7 @@ internal fun ColumnScope.ReviewContent(
             }
         }
         if (plan.ai) Caption("已开启 AI 回复，入房后会自动发送通过校验的气泡。")
+        Caption("结束后 · ${plan.exit.mode}")
         if (state.status != "未监听") Caption(state.status)
     }
     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(9.dp),

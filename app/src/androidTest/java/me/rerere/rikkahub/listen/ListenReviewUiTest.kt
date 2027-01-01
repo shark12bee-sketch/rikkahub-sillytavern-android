@@ -120,4 +120,26 @@ class ListenReviewUiTest {
             assertEquals(old,legacy.readText())
         } finally { root.deleteRecursively() }
     }
+
+    @Test fun onlyRoleSendsAndPausedRoomStaysVisible() {
+        val session = ListenSession(context.applicationContext)
+        val b = Binding("chat","role","1","2")
+        val room = Room("room","123",listOf(Member("1","角色"),Member("2","主账号")))
+        var paused by mutableStateOf(false)
+        ui.setContent {
+            MaterialTheme {
+                Column(Modifier.fillMaxSize().systemBarsPadding()) {
+                    RoomView(ListenState(binding=b,room=room,paused=paused,
+                        status=if (paused) "已暂停监听" else "已入房"),room,b,session)
+                }
+            }
+        }
+        ui.onNodeWithText("发送房间气泡").assertDoesNotExist()
+        ui.onNodeWithText("发送").assertDoesNotExist()
+        ui.onNodeWithText("暂停监听").assertIsDisplayed()
+        ui.runOnIdle { paused = true }
+        ui.onNodeWithText("恢复监听").assertIsDisplayed()
+        ui.onNodeWithText("已暂停监听").assertIsDisplayed()
+        ui.onNodeWithText("主账号").assertIsDisplayed()
+    }
 }

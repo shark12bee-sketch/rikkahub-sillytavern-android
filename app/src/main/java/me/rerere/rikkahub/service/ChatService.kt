@@ -1441,6 +1441,15 @@ class ChatService(
 
     // ---- 处理消息补全 ----
 
+    private suspend fun listeningExperience(
+        conversation: Conversation, path: List<String>, once: String? = null
+    ): String {
+        val session = KoinJavaComponent.get<me.rerere.rikkahub.listen.ListenSession>(
+            me.rerere.rikkahub.listen.ListenSession::class.java)
+        val key = me.rerere.rikkahub.listen.ListenKey(conversation.id.toString(), conversation.assistantId.toString())
+        return session.brain.experience(key,path,once)
+    }
+
     internal fun resumeListeningStory(id: Uuid, role: String, path: List<String>, visit: String, trigger: String): Boolean {
         val session = sessionManager.getOrCreate(id)
         fun valid() = session.state.value.let { c ->
@@ -1542,9 +1551,7 @@ class ChatService(
 
             val listenPath = generationMessages.map { it.id.toString() }
             if (expectedPath != null && expectedPath != listenPath) return
-            val listenMemory = KoinJavaComponent.get<me.rerere.rikkahub.listen.ListenSession>(
-                me.rerere.rikkahub.listen.ListenSession::class.java).brain.experience(
-                me.rerere.rikkahub.listen.ListenKey(conversationId.toString(), conversation.assistantId.toString()), listenPath, listenOnce)
+            val listenMemory = listeningExperience(conversation, listenPath, listenOnce)
             if (listenOnce != null && listenMemory.isBlank()) return
             if (expectedPath != null && (session.state.value.currentMessages.map { it.id.toString() } != expectedPath ||
                     session.state.value.assistantId != conversation.assistantId)) return
@@ -1943,6 +1950,7 @@ class ChatService(
                     conversationId = conversation.id,
                     settings = settings,
                     model = model,
+                    listenMemory = listeningExperience(conversation, conversation.currentMessages.map { it.id.toString() }),
                     messages = messages,
                     assistant = assistant,
                     maxSteps = maxSteps,

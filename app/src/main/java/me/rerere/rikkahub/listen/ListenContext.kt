@@ -38,7 +38,7 @@ internal fun cleanSummary(text: String, thoughts: CustomThoughtSettings? = null)
         visible = match.removeFrom(visible)
     }
     return visible.replace(reasoning, "")
-    .replace(Regex("""(?m)^\s*```[^\n]*$"""), "").trim()
+        .replace(Regex("""(?m)^\s*```[^\n]*$"""), "").trim()
 }
 
 internal fun cleanStory(text: String) = text.replace(reasoning, "").replace(fences, "").trim()
@@ -61,7 +61,7 @@ private fun Conversation.history(p: ListenPlan, summary: Boolean, s: Settings, a
         var text = it.plain()
         if (p.clean && summary) text = cleanStory(text)
         if (custom != null) text = text.replace(custom, "")
-        if (text.isBlank()) null else if (it.role == MessageRole.USER) UIMessage.user(text) else UIMessage.assistant(text)
+        if (text.isBlank()) null else UIMessage(id = it.id, role = it.role, parts = listOf(UIMessagePart.Text(text)))
     }
     val cleaned = if (p.regex == "继承") messages.forPromptRegexes(s, a, a.modeInjectionIds) else messages
     return cleaned.withinBudget(if (summary) p.summaryTokens else p.rpTokens) { estimateTokens(it.plain()) + 4 }
@@ -213,3 +213,17 @@ internal fun RoomRequest.fitWindow(removable: Set<Uuid>): RoomRequest {
     guard(total <= available, "固定提示词与事件超过模型上下文，请精简设置或更换模型")
     return copy(messages = kept, trimmed = messages.size - kept.size)
 }
+
+
+internal fun RoomRequest.summarySource(chat: Conversation): String {
+    val ids = messages.mapTo(hashSetOf()) { it.id }
+    val positions = chat.currentMessages.mapIndexedNotNull { i, msg -> (i + 1).takeIf { msg.id in ids } }
+    if (positions.isEmpty()) return "未携带主对话历史"
+    return "取自第 ${positions.first()}–${positions.last()} 楼 · 实际 ${positions.size} 条"
+}
+
+// A listening handoff is a new RP reply, not a continuation or a fake user message.
+internal fun departureReplyBase(history: List<UIMessage>, model: Model): List<UIMessage> =
+    if (history.lastOrNull()?.role == MessageRole.ASSISTANT)
+        history + UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = model.id)
+    else history

@@ -1028,9 +1028,6 @@ class GenerationLoop(
         // The departure instruction is request-only. Never append the answer to an existing RP turn.
         val requestContext = if (listenTrigger.isNullOrBlank()) internalMessages
             else internalMessages + UIMessage.system(listenTrigger)
-        if (listenTrigger != null && messages.lastOrNull()?.role == MessageRole.ASSISTANT) {
-            messages = messages + UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = model.id)
-        }
         val escapedMessages = if (settings.huadengSettings.enableSystemPromptEscape) {
             requestContext.map { msg ->
                 msg.copy(
@@ -1054,7 +1051,8 @@ class GenerationLoop(
         )
         PromptDebugCache.store(conversationId, escapedMessages)
 
-        var messages: List<UIMessage> = messages
+        var messages: List<UIMessage> = if (listenTrigger == null) messages
+            else me.rerere.rikkahub.listen.departureReplyBase(messages,model)
         // 酒馆模式且不保留工具：模型级内置工具（搜索/URL 上下文等）同样不进请求
         val requestModel = if (settings.huadengSettings.enableTavernMode &&
             !settings.huadengSettings.tavernModeKeepTools

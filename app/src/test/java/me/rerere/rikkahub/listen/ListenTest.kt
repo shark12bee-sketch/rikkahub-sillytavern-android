@@ -466,4 +466,19 @@ class ListenTest {
         assertTrue(parts.size > 1)
         assertEquals(source,parts.joinToString(""))
     }
+
+    @Test fun departureStartsFreshTurnWithoutEditingLastAssistant() {
+        val last = UIMessage.assistant("old")
+        val old = listOf(last)
+        val model = Model(modelId="fixture")
+        val fresh = departureReplyBase(old, model)
+        assertEquals(2,fresh.size)
+        assertEquals(last,fresh.first())
+        assertEquals(last.role,fresh.last().role)
+        assertNotEquals(last.id,fresh.last().id)
+        assertTrue(fresh.last().parts.isEmpty())
+        assertEquals("old",old.single().plain())
+        val question = listOf(UIMessage.user("user"))
+        assertSame(question,departureReplyBase(question,model))
+    }
 }
