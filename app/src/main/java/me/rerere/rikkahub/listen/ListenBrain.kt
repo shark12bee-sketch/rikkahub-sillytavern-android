@@ -1,8 +1,7 @@
 package me.rerere.rikkahub.listen
 
 import android.content.Context
-import android.util.AtomicFile
-import java.io.File
+import android.os.SystemClock
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -27,7 +26,7 @@ internal data class ListenKey(val chat: String, val role: String)
 internal data class Review(
     val key: ListenKey, val record: ListenRecord, val title: String, val role: String,
     val tool: ToolPreference, val busy: Boolean = false, val status: String = "",
-    val failure: String? = null, val pending: Boolean = false,
+    val profile: RolePlan? = null, val failure: String? = null, val pending: Boolean = false,
 )
 internal data class RoomStats(val requests: Int = 0, val tokens: Int? = null)
 
@@ -40,7 +39,8 @@ internal class ListenBrain(
     private val providers by inject<ProviderManager>()
     private val memories by inject<MemoryRepository>()
     val settings get() = store.settingsFlow
-    private val codec = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+    private val archive = ListenArchive(app.noBackupFilesDir)
+    private var timeline: Timeline? = null
     private val io = Mutex()
     private val cache = linkedMapOf<ListenKey, ListenRecord>()
     private val state = MutableStateFlow<Review?>(null)
@@ -53,44 +53,46 @@ internal class ListenBrain(
     private var ticket = 0
     private var approved: ListenKey? = null
 
-    private fun file(name: String): AtomicFile {
-        require(name.matches(Regex("[a-fA-F0-9-]+")))
-        return AtomicFile(File(app.noBackupFilesDir, "listen-$name.json"))
+    private suspend fun <T> storage(block: ListenArchive.() -> T) = io.withLock {
+        withContext(Dispatchers.IO) { archive.block() }
     }
-    private fun write(name: String, data: String) {
-        val target = file(name)
-        val stream = target.startWrite()
-        try { stream.write(data.toByteArray()); target.finishWrite(stream) }
-        catch (e: Exception) { target.failWrite(stream); throw e }
+    private fun enqueue(block: ListenArchive.() -> Unit) {
+        scope.launch {
+            try { storage(block) }
+            catch (_: Exception) { log("一起听本地记录保存失败") }
+        }
     }
-    private suspend fun preference(role: String) = withContext(Dispatchers.IO) {
-        val f = file(role)
-        if (f.baseFile.exists()) codec.decodeFromString<ToolPreference>(f.readFully().decodeToString()) else ToolPreference()
-    }
+    init { enqueue { recover() } }
+    private suspend fun preference(role: String) = storage { profile(role).tool }
     private suspend fun load(key: ListenKey, c: Conversation): ListenRecord {
         guard(c.id.toString() == key.chat && c.assistantId.toString() == key.role, "角色或对话已切换")
-        val saved = cache[key] ?: withContext(Dispatchers.IO) {
-            val f = file(key.chat + "-" + key.role)
-            if (f.baseFile.exists()) codec.decodeFromString<ListenRecord>(f.readFully().decodeToString()) else ListenRecord()
-        }
         val path = c.branch()
-        if (cache.size >= 4 && key !in cache) cache.remove(cache.keys.first())
-        return (if (path.extendsPath(saved.path) && path.extendsPath(saved.summaryPath)) saved
-            else ListenRecord(plan = saved.plan)).copy(path = path).also { cache[key] = it }
+        val result = storage { load(key, path, profile(key.role).plan) }
+        cache.clear()
+        cache[key] = result
+        return result
     }
     private fun persist(key: ListenKey, record: ListenRecord, tool: ToolPreference? = null) {
         cache[key] = record
-        scope.launch {
-            try {
-                io.withLock {
-                    withContext(Dispatchers.IO) {
-                        write(key.chat + "-" + key.role, codec.encodeToString(ListenRecord.serializer(), record))
-                        if (tool != null) write(key.role, codec.encodeToString(ToolPreference.serializer(), tool))
-                    }
-                }
-            } catch (_: Exception) { log("一起听配置或历史保存失败") }
+        val pending = state.value?.pending == true
+        val profile = state.value?.profile
+        enqueue {
+            if (tool != null && profile != null) saveRole(key.role, profile)
+            saveStory(key, record, pending)
         }
     }
+    fun bindAccount() {
+        val current = state.value ?: return
+        current.profile?.let { session.bindInvitation(it) }
+    }
+    fun invitation(peer: String, auto: Boolean) {
+        val current = state.value ?: return
+        val uid = session.state.value.account?.uid ?: return
+        val next = current.profile?.copy(uid = uid, peer = peer, auto = auto) ?: return
+        state.value = current.copy(profile = next)
+        enqueue { saveRole(current.key.role, next) }
+    }
+
     fun watch(key: ListenKey) = chat.getConversationFlow(Uuid.parse(key.chat))
     private fun conversation(key: ListenKey) = watch(key).value
     private fun matches(key: ListenKey, record: ListenRecord): Boolean {
@@ -114,16 +116,20 @@ internal class ListenBrain(
                 val s = store.awaitLoaded()
                 val c = conversation(key)
                 val record = load(key, c)
-                val pref = preference(key.role)
-                if (mark == ticket) state.value = Review(key, record, c.title, s.getAssistantOf(c).name, pref)
+                val profile = storage { profile(key.role) }
+                if (mark == ticket) {
+                    state.value = Review(key, record, c.title, s.getAssistantOf(c).name, profile.tool, profile = profile)
+                    bindAccount()
+                }
             } catch (_: Exception) { log("准备失败，请重新打开对话") }
         }
     }
 
-    fun save(r: Review, summaryEdited: Boolean = false) {
+    fun save(r: Review, summaryEdited: Boolean = false, explicit: Boolean = false) {
         if (state.value?.key != r.key || r.busy || !matches(r.key, r.record)) return
         val record = if (summaryEdited) r.record.copy(summaryPath = conversation(r.key).branch()) else r.record
-        state.value = r.copy(record = record, failure = null, status = "已保存")
+        val role = r.profile?.copy(plan = record.plan, tool = r.tool, savedAt = if (explicit) System.currentTimeMillis() else r.profile.savedAt)
+        state.value = r.copy(record = record, profile = role, failure = null, status = "已保存")
         persist(r.key, record, r.tool)
     }
 
@@ -137,9 +143,9 @@ internal class ListenBrain(
     fun approve(r: Review): Boolean {
         if (state.value != r || r.busy || !matches(r.key, r.record)) return false
         val record = r.record.copy(path = conversation(r.key).branch())
-        persist(r.key, record, r.tool)
         approved = r.key
         state.value = r.copy(record = record, pending = false)
+        persist(r.key, record, r.tool)
         usage.value = RoomStats()
         return true
     }
@@ -174,16 +180,17 @@ internal class ListenBrain(
         preparing = scope.launch {
             try {
                 val record = load(key, cutoff)
-                val pref = preference(key.role)
-                val r = Review(key, record, cutoff.title, store.awaitLoaded().getAssistantOf(cutoff).name, pref,
+                val profile = storage { profile(key.role) }
+                val r = Review(key, record, cutoff.title, store.awaitLoaded().getAssistantOf(cutoff).name, profile.tool, profile = profile,
                     busy = true, pending = true, status = "本轮回复结束后整理剧情")
                 state.value = r
+                bindAccount()
                 chat.getGenerationJobStateFlow(cutoff.id).first()?.join()
                 ensureActive()
                 guard(matches(key, record), "分支已变化，请重新准备")
                 if (record.plan.reuse && record.summary.isNotBlank()) {
                     state.value = r.copy(busy = false, status = "沿用上次摘要，等待检阅")
-                } else summarize(r, cutoff, "", mark)
+                } else summarize(r, conversation(key), "", mark)
             } catch (e: Exception) { ensureActive(); preparationError(key, e) }
         }
         return "已创建一起听准备任务，回复结束后整理剧情。尚未监听或入房，请用户打开＋菜单的一起听检阅并确认。"
@@ -211,10 +218,7 @@ internal class ListenBrain(
     // A preview is a read-only snapshot. It never enters the generation queue or saves drafts.
     suspend fun preview(r: Review, c: Conversation, summary: Boolean, extra: String): String {
         guard(matches(r.key, r.record), "分支已变化，请重新打开")
-        val account = session.state.value
-        val rec = r.record.copy(history = r.record.history.filter {
-            it.uid == account.account?.uid && it.peer == account.peer
-        })
+        val rec = r.record.freshRoom()
         val req = request(c, rec, if (summary) null else Moment(Trigger.Join, null, emptyList()), extra)
         return withContext(Dispatchers.Default) { req.preview() }
     }
@@ -229,7 +233,8 @@ internal class ListenBrain(
             currentCoroutineContext().ensureActive()
             throw ListenError(summaryFailure(e, modelStage = true))
         }
-        val cleaned = cleanStory(text)
+        val cleaned = cleanSummary(text)
+        log("总结响应 · 可见正文 ${text.length} 字符 · 清理后 ${cleaned.length} 字符")
         guard(cleaned.isNotBlank(), if (text.isBlank()) "模型未返回正文，请检查模型和输出上限"
             else "清理后摘要为空，请让模型直接输出纯文字")
         if (mark != ticket) return
@@ -286,21 +291,44 @@ internal class ListenBrain(
     fun begin(b: Binding, room: Room) {
         val key = ListenKey(b.conversation, b.assistant)
         val record = cache[key] ?: return
-        active?.stop()
-        active = RoomInteraction(this, session, scope, b, room, record.copy(
-            history = record.history.filter { it.uid == b.uid && it.peer == b.peer }), log,
-            current = { conversation(key) }, valid = { matches(key, record) },
+        if (timeline != null) return
+        val t = Timeline(Visit(key.chat, key.role, record.path, room.id, b.uid, b.peer, System.currentTimeMillis()))
+        timeline = t
+        checkpoint(t)
+        active = RoomInteraction(this, session, scope, b, room, record.freshRoom(), log,
+            current = { conversation(key) }, valid = { timeline === t && matches(key, record) },
             save = { updated ->
-                val other = record.history.filterNot { it.uid == b.uid && it.peer == b.peer }
-                persist(key, updated.copy(history = other + updated.history))
+                if (timeline === t) {
+                    t.messages(updated.history)
+                    checkpoint(t)
+                }
             })
         active?.start()
     }
-    fun end() {
+    private fun checkpoint(t: Timeline) {
+        val snapshot = t.value
+        enqueue { saveVisit(snapshot) }
+    }
+    fun playback(sample: Playback) {
+        val t = timeline ?: return
+        val previous = t.value
+        t.sample(sample, SystemClock.elapsedRealtime(), System.currentTimeMillis())
+        if (previous.tracks.size != t.value.tracks.size || t.value.updated / 30000 != lastCheckpoint / 30000) {
+            lastCheckpoint = t.value.updated
+            checkpoint(t)
+        }
+    }
+    private var lastCheckpoint = 0L
+    fun accepts(b: Binding, time: Long) = timeline?.value?.accepts(b, time) == true
+    fun end(reason: String = "停止监听") {
+        val t = timeline
+        timeline = null
         active?.stop()
         active = null
         lastRequest.value = null
         state.value = null
+        val ended = t?.finish(reason, SystemClock.elapsedRealtime(), System.currentTimeMillis()) ?: return
+        enqueue { saveVisit(ended) }
     }
     fun accept(signal: ListenSignal, message: Bubble? = null) { active?.accept(signal, message) }
 }

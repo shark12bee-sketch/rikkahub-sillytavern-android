@@ -103,7 +103,8 @@ internal class ListenSession(private val app: Context) {
                         s = s.copy(accountStatus = "未登录")
                         return@launch
                     }
-                    s = s.copy(peer = saved.peer, autoAccept = saved.auto)
+                    legacyPeer = saved.peer
+                    s = s.copy(peer = "", autoAccept = false)
                     handled.addAll(saved.recent.split(',').filter { it.isNotEmpty() })
                     saved.client
                 }
@@ -112,11 +113,13 @@ internal class ListenSession(private val app: Context) {
                 val identity = client.profile()
                 if (scan) {
                     withContext(Dispatchers.IO) { store.save(client, s.peer, false, "") }
-                    s = s.copy(autoAccept = false)
+                    legacyPeer = ""
+                    s = s.copy(peer = "", autoAccept = false)
                     handled.clear()
                 }
                 api = client
                 s = s.copy(account = identity, accountStatus = "已登录")
+                brain.bindAccount()
                 log("账号验证成功")
             } catch (e: CancellationException) {
                 s = s.copy(accountStatus = if (api == null) "未登录" else "已登录")
@@ -154,6 +157,15 @@ internal class ListenSession(private val app: Context) {
         }
     }
 
+    private var legacyPeer = ""
+    fun bindInvitation(plan: RolePlan) {
+        val uid = s.account?.uid ?: return
+        if (s.binding != null) return
+        val same = plan.uid == uid
+        s = s.copy(peer = if (same) plan.peer else if (plan.uid.isEmpty()) legacyPeer else "",
+            autoAccept = same && plan.auto && plan.peer.validPeer(uid))
+    }
+
     fun saveInvitation(peer: String, enable: Boolean) {
         val client = api ?: return
         val uid = s.account?.uid ?: return
@@ -161,7 +173,7 @@ internal class ListenSession(private val app: Context) {
         accountScope.launch {
             s = s.copy(busy = true)
             try {
-                persist(client, enable, peer)
+                brain.invitation(peer, enable)
                 s = s.copy(peer = peer, autoAccept = enable)
             } catch (_: Exception) {
                 status("邀请设置保存失败，请重新设置主账号")
@@ -169,9 +181,9 @@ internal class ListenSession(private val app: Context) {
         }
     }
 
-    private suspend fun persist(client: MusicApi, auto: Boolean = s.autoAccept, peer: String = s.peer) {
+    private suspend fun persist(client: MusicApi) {
         val recent = handled.toList().takeLast(30).joinToString(",")
-        withContext(Dispatchers.IO) { store.save(client, peer, auto, recent) }
+        withContext(Dispatchers.IO) { store.save(client, legacyPeer, false, recent) }
     }
 
     fun start(conversation: String, assistant: String) {
@@ -227,7 +239,7 @@ internal class ListenSession(private val app: Context) {
                     throw e
                 }
                 if (room == null) {
-                    if (s.room != null) { log("房间已结束"); break }
+                    if (s.room != null) { brain.end("房间已结束"); log("房间已结束"); break }
                     if (joining != null && ++missesAfterAccept <= 3) {
                         delay(2000)
                         continue
@@ -264,6 +276,7 @@ internal class ListenSession(private val app: Context) {
                 } else {
                     val expected = s.room?.id ?: joining
                     if ((expected != null && expected != room.id) || !room.valid(b.uid, b.peer)) {
+                        brain.end("房间或成员变化")
                         log("房间或成员不符，已停止收发")
                         break
                     }
@@ -292,7 +305,6 @@ internal class ListenSession(private val app: Context) {
                 delay(ListenConfig.retry(attempts++))
             }
         }
-        brain.end()
         music?.cancelAndJoin()
         stopChannel()
     }
@@ -347,6 +359,7 @@ internal class ListenSession(private val app: Context) {
                     val current = sample.calibrate(old, now)
                     val changed = old?.song != current.song
                     s = s.copy(playback = current, lyrics = if (changed) emptyList() else s.lyrics)
+                    brain.playback(current)
                     if (changed) {
                         metadata?.cancel()
                         if (current.song.isNotBlank()) {
@@ -364,6 +377,7 @@ internal class ListenSession(private val app: Context) {
                                 val latest = s.playback ?: return@launch
                                 if (latest.song == current.song) s = s.copy(playback = latest.copy(
                                     name = detail.name, artist = detail.artist, cover = detail.cover, duration = detail.duration))
+                                s.playback?.let(brain::playback)
                             } catch (_: Exception) { ensureActive(); log("歌曲详情暂不可用") }
                         }
                     }
@@ -441,13 +455,14 @@ internal class ListenSession(private val app: Context) {
 
     private fun incoming(data: JsonObject, b: Binding) {
         val msg = data.bubble(b) { log("过滤气泡 · $it") } ?: return
+        if (s.binding !== b || !brain.accepts(b, msg.time)) return
         val next = s.bubbles.received(msg, b.uid)
         if (next === s.bubbles) return
         s = s.copy(bubbles = next)
         if (data.str("history") != "true" && msg.sender == b.peer) {
             event(ListenSignal.UserMessageReceived, msg)
             if (SystemClock.elapsedRealtime() - (s.playback?.checked ?: 0) > 3500L) refresh?.trySend(Unit)
-        }
+        } else if (msg.sender == b.peer) brain.accept(ListenSignal.ConnectionChanged, msg)
     }
 
     fun send(text: String, owner: Binding?, expected: Room?): Boolean {
@@ -512,6 +527,7 @@ internal class ListenSession(private val app: Context) {
         if (s.binding !== owner || s.stopping || s.room?.confirms(target, owner) != true) return
         s = s.copy(busy = true)
         val task = running
+        brain.end("主动退出房间")
         stop()
         accountScope.launch {
             task?.join()

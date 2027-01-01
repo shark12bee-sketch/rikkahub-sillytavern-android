@@ -281,6 +281,14 @@ internal fun ColumnScope.ReviewContent(
         val valid = p.maxSeconds >= p.minSeconds && (p.summaryRange != "自定义楼层" || p.to >= p.from) &&
             (p.regex != "自定义" || listOf(p.strip, p.outputStrip).all { runCatching { Regex(it) }.isSuccess })
         Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            r.profile?.alternatives?.takeIf { it.isNotEmpty() }?.let { copies ->
+                GroupTitle("恢复旧窗口配置")
+                Caption("旧版没有单独记录保存时间。请选择要共享的配置后保存，原副本会保留。")
+                Pick("旧窗口", copies.entries.firstOrNull { it.value == p }?.key.orEmpty(),
+                    mapOf("" to "当前修改") + copies.keys.associateWith { it }) {
+                    copies[it]?.let { old -> p = old }
+                }
+            }
             GroupTitle("角色与模型")
             Group {
                 Section("角色工具", HugeIcons.Tools, "对${r.role.ifBlank { "当前助手" }}的所有对话生效", first = true) {
@@ -314,7 +322,7 @@ internal fun ColumnScope.ReviewContent(
         if (!valid) Text("请检查时间区间、楼层和正则表达式。", color = MaterialTheme.colorScheme.error)
         Primary("保存设置", Modifier.fillMaxWidth().padding(vertical = 8.dp),
             valid && !r.busy && !state.busy && (state.account == null || peer.isEmpty() || validPeer)) {
-            brain.save(r.copy(record = rec.copy(plan = p), tool = tool))
+            brain.save(r.copy(record = rec.copy(plan = p), tool = tool), explicit = true)
             if (state.account != null && (peer != state.peer || auto != state.autoAccept))
                 session.saveInvitation(peer, auto)
             back()
@@ -340,6 +348,8 @@ internal fun ColumnScope.ReviewContent(
     val draft = r.copy(record = rec.copy(summary = summary))
     Column(Modifier.weight(1f).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         PairHeader(r, state)
+        if (r.profile?.let { it.savedAt == 0L && it.alternatives.isNotEmpty() } == true)
+            Caption("检测到多份旧配置，无法确定最后保存时间。请打开设置选择并保存。")
         Group {
             Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -377,7 +387,7 @@ internal fun ColumnScope.ReviewContent(
                 if (r.status.isNotEmpty()) Caption(r.status)
                 r.failure?.let {
                     Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(10.dp)) {
-                        Text("总结失败\n$it", Modifier.fillMaxWidth().padding(12.dp),
+                        Text((if (rec.summary.isNotEmpty()) "总结失败，已保留旧摘要" else "总结失败") + "\n$it", Modifier.fillMaxWidth().padding(12.dp),
                             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onErrorContainer)
                     }
                 }
@@ -403,7 +413,7 @@ internal fun ColumnScope.ReviewContent(
     Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(9.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Action("取消", Modifier.weight(1f).heightIn(min = 48.dp), click = cancel)
-        Primary("确认并开始监听", Modifier.weight(2.35f), ready && !r.busy) {
+        Primary("确认并开始监听", Modifier.weight(2.35f), ready && !r.busy && r.profile?.let { it.savedAt == 0L && it.alternatives.isNotEmpty() } != true) {
             brain.save(draft, summary != rec.summary)
             brain.review.value?.takeIf { it.key == r.key }?.let { if (brain.approve(it)) start() }
         }

@@ -69,9 +69,9 @@ internal class RoomInteraction(
             if (!own && msg.sender != owner.peer) return
             val snap = snapshot(Trigger.Reply)
             val line = RoomLine(own, msg.text, msg.time, snap.playback?.song.orEmpty(), snap.playback?.progress,
-                msg.id, room.id, owner.peer, owner.uid)
+                if (msg.fallbackId) "${msg.time}:${msg.text}" else msg.id, room.id, owner.peer, owner.uid)
             if (record.history.any { it.id == line.id && it.room == line.room && it.own == own }) return
-            record = record.copy(history = record.history + line)
+            record = record.copy(history = (record.history + line).sortedBy { it.time })
             save(record)
             if (own) { lastSpoke = SystemClock.elapsedRealtime(); return }
             if (!p.ai || signal != ListenSignal.UserMessageReceived) return

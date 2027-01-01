@@ -284,4 +284,46 @@ class ListenTest {
         }
         assertFalse("456".validPeer(null))
     }
+
+    @Test fun oldConfigurationsAndChatIsolation() {
+        val original = ListenPlan(system = "custom", ai = true)
+        val tool = ToolPreference(enabled = true)
+        val migrated = migratedPlan(mapOf("empty" to ListenPlan(), "x" to original), tool)
+        assertEquals(original, migrated.plan)
+        assertEquals(tool, migrated.tool)
+        val choices = migratedPlan(mapOf("x" to original, "y" to original.copy(count = 2)), tool)
+        assertEquals(2, choices.alternatives.size)
+        val v = Visit("c","a",listOf("root","branch"),"r","1","2",100)
+        assertTrue(v.belongs(ListenKey("c","a"),v.path+"new"))
+        assertFalse(v.belongs(ListenKey("c","b"),v.path))
+        assertFalse(v.belongs(ListenKey("other","a"),v.path))
+        assertFalse(v.belongs(ListenKey("c","a"),listOf("root")))
+    }
+
+    @Test fun visitsHaveIndependentBoundariesAndFreezeOnce() {
+        val v = Visit("c","a",emptyList(),"r","1","2",100)
+        val timeline = Timeline(v)
+        val b = Binding("c","a","1","2")
+        assertTrue(v.accepts(b,101))
+        assertFalse(v.accepts(b,99))
+        val all = (1..100).map { RoomLine(false,"old",100L+it,"s",0,"$it","r","2","1") }
+        timeline.messages(all)
+        timeline.sample(Playback("s","PLAY",0,100),100,100)
+        timeline.sample(Playback("s","PAUSE",500,600),600,600)
+        val frozen = timeline.finish("stop",900,900)!!
+        assertEquals(500L,frozen.tracks.single().played)
+        assertEquals(100,frozen.lines.size)
+        assertFalse(frozen.accepts(b,1000))
+        assertNull(timeline.finish("second",1000,1000))
+        timeline.messages(emptyList())
+        assertEquals(frozen,timeline.value)
+        val newRoom = Visit("c","a",emptyList(),"r","1","2",1100)
+        assertNotEquals(v.id,newRoom.id)
+        assertTrue(ListenRecord(history = all).freshRoom().history.isEmpty())
+    }
+
+    @Test fun markdownSummaryIsNotAnRpStatusBlock() {
+        assertEquals("# 总结\n- 正文",cleanSummary("<think>hidden</think>\n```markdown\n# 总结\n- 正文\n```"))
+        assertEquals("",cleanSummary("<thinking>hidden"))
+    }
 }

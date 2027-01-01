@@ -1697,6 +1697,7 @@ private fun String.escapeXmlTags(): String =
 
 /** 酒馆模式保留工具面：插件工具 + 文件/搜索/抓取/计算器 + 记忆，其余一律不算 */
 private fun String.isTavernBaseTool(): Boolean =
+    this == "start_listen_together" ||
     startsWith("plugin_") ||
         startsWith("search_") ||
         startsWith("scrape_") ||
