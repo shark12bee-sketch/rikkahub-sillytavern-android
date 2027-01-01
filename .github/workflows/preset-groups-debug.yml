@@ -56,8 +56,9 @@ jobs:
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           script: |
-            ./gradlew :app:connectedDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.rikkahub.listen.ListenReviewUiTest -x :web:buildWebUi
+            ./gradlew :app:connectedDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.rikkahub.listen.ListenReviewUiTest -x :web:buildWebUi || touch listen-ui-failed
             adb pull /sdcard/Android/data/me.rerere.rikkahub.huadeng.debug/files/listen-review listen-review
+            test ! -e listen-ui-failed
       - uses: actions/upload-artifact@v4
         if: always() && contains(github.event.head_commit.message, '[listen-ui]')
         with:

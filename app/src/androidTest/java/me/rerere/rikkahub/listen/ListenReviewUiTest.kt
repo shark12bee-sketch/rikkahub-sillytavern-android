@@ -64,8 +64,8 @@ class ListenReviewUiTest {
         snapshot("review")
         fun expand(name: String, text: String) {
             ui.onNodeWithText(name).performScrollTo().assertHasClickAction().performClick()
-            ui.waitUntil(5000) { ui.onAllNodesWithText(text).fetchSemanticsNodes().isNotEmpty() }
-            ui.onNodeWithText(text).performScrollTo().assertIsDisplayed()
+            ui.waitUntil(5000) { ui.onNodeWithText(text).isDisplayed() }
+            ui.onNodeWithText(text).assertIsDisplayed()
             ui.onNodeWithText("模型请求超时", substring = true).assertExists()
         }
         expand("总结请求", "summary-only")

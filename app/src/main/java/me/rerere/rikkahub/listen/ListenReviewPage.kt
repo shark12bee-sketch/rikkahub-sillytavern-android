@@ -13,6 +13,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.data.datastore.Settings
 
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -160,7 +162,17 @@ private fun RequestPreview(previewRequest: suspend (Review, Boolean, String) -> 
         catch (e: CancellationException) { throw e }
         catch (e: Exception) { summaryFailure(e) }
     }
-    Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(10.dp)) {
+    val target = remember { BringIntoViewRequester() }
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(result != null) {
+        if (result != null && !shown) {
+            withFrameNanos { }
+            target.bringIntoView()
+            shown = true
+        }
+    }
+    Surface(Modifier.bringIntoViewRequester(target), color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = RoundedCornerShape(10.dp)) {
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Caption(model)
             Caption(range)
