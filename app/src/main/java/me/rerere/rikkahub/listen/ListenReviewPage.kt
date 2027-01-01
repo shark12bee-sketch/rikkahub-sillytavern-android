@@ -346,9 +346,9 @@ internal fun ColumnScope.ReviewContent(
         Primary("恢复监听", Modifier.fillMaxWidth(), same && state.account?.uid == pending.uid && !state.busy) {
             session.restoreVisit(pending)
         }
-        Action("结束本次一起听", enabled = same) { end = true }
-        if (end) AlertDialog(onDismissRequest = { end = false }, title = { Text("结束并归档本次一起听？") },
-            confirmButton = { TextButton({ end = false; brain.endPending(pending) }) { Text("确认结束") } },
+        Action("结束一起听", enabled = same && state.account?.uid == pending.uid) { end = true }
+        if (end) AlertDialog(onDismissRequest = { end = false }, title = { Text("结束一起听并退出网易云房间？") },
+            confirmButton = { TextButton({ end = false; session.restoreVisit(pending, ending = true) }) { Text("确认结束") } },
             dismissButton = { TextButton({ end = false }) { Text("取消") } })
         return
     }
@@ -579,7 +579,7 @@ private fun PlanEditor(p: ListenPlan, s: Settings, models: Map<String, String>, 
             Field("附加要求", x.extra) { change(x.copy(extra = it)) }
             NumberField("最大输出 Token", x.limit, 64..8192) { change(x.copy(limit = it)) }
             Field("主动回复提示词", x.trigger) { change(x.copy(trigger = it)) }
-            Toggle("将摘要注入主对话", x.inject) { change(x.copy(inject = it)) }
+            Toggle("将摘要写为主对话助手消息", x.inject) { change(x.copy(inject = it)) }
             Toggle("下次一起听携带最近的离房摘要", x.carry) { change(x.copy(carry = it)) }
         }
     }
@@ -625,11 +625,14 @@ internal fun ListeningHistory(brain: ListenBrain, owner: ListenKey) {
 @Composable
 private fun VisitDetail(brain: ListenBrain, plan: ListenPlan?, v: Visit) {
     Caption(v.reason)
-    if (v.state != "总结中") {
+    if (v.state != "总结中" && v.state != "写入中") {
         var draft by remember(v.id,v.memory) { mutableStateOf(v.memory) }
         var deleting by remember { mutableStateOf(false) }
         Field("离房经历摘要", draft) { draft = it }
-        Toggle("注入原对话", v.enabled) { brain.updateVisit(v.copy(enabled = it)) }
+        if (!v.id.startsWith("legacy-")) {
+            Action("写入原对话", enabled = v.memory.isNotBlank() && draft == v.memory) { brain.publish(v) }
+            Caption("历史编辑只修改归档，已写入的消息请在对话中编辑。")
+        }
         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             Action("保存", Modifier.weight(1f), enabled = draft.isNotBlank()) {
                 brain.updateVisit(v.copy(memory = draft.trim(), state = "已编辑"))
@@ -640,7 +643,7 @@ private fun VisitDetail(brain: ListenBrain, plan: ListenPlan?, v: Visit) {
             Action("删除", Modifier.weight(1f), enabled = v.memory.isNotBlank()) { deleting = true }
         }
         if (deleting) AlertDialog(onDismissRequest = { deleting = false },
-            title = { Text("删除摘要并停止注入？") }, text = { Text("歌曲与弹幕记录将保留。") },
+            title = { Text("删除归档摘要？") }, text = { Text("歌曲与弹幕记录将保留。") },
             confirmButton = { TextButton({
                 deleting = false
                 brain.updateVisit(v.copy(memory = "", enabled = false, state = "仅记录"))

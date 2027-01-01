@@ -215,10 +215,11 @@ internal class ListenArchive(private val root: File) {
                 val id = file.nameWithoutExtension.removePrefix("visit-")
                 val header = local("index-$id")
                 val cached = runCatching { read<Visit>(header) }.getOrNull()
-                if (cached != null && cached.id == id && cached.state != "总结中") return@mapNotNull cached
+                if (cached != null && cached.id == id && cached.state !in setOf("总结中","写入中")) return@mapNotNull cached
                 val v = visit(id) ?: return@mapNotNull null
                 val restored = when {
                     v.ended == null -> v.copy(paused = true, state = "待恢复")
+                    v.state == "写入中" -> v.copy(state = "写入中断，请核对原对话")
                     v.state == "总结中" -> v.copy(state = "总结中断，可重试")
                     else -> v
                 }

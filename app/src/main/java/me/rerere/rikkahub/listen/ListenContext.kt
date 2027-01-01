@@ -134,7 +134,7 @@ internal fun assembleRoom(
         val eventIds = moment.messages.map { it.id }.toSet()
         val prior = record.history.filterNot { it.id in eventIds && it.room == moment.messages.firstOrNull()?.room }
         val recent = p.recentBubbles(prior)
-        recent.forEach { messages += if (it.own) UIMessage.assistant(it.text) else UIMessage.user(it.text) }
+        messages += recent.timedHistory()
         messages += UIMessage.user(buildString {
             moment.playback?.let {
                 appendLine("事件时的歌曲：${it.name} · ${it.artist}，ID ${it.song}，${it.status}，进度 ${it.progress ?: "未知"} ms")
@@ -146,7 +146,7 @@ internal fun assembleRoom(
                 Trigger.Song -> p.change
                 Trigger.Timer -> p.scheduled
             })
-            moment.messages.forEach { appendLine("对方气泡（歌曲 ${it.song}）：${it.text}") }
+            moment.messages.forEach { appendLine("对方气泡（歌曲 ${it.song}）：${it.timed()}") }
             appendLine(p.style)
             appendLine(p.format(moment.kind == Trigger.Song))
         })
@@ -192,7 +192,7 @@ internal fun assembleRoom(
 internal fun ListenPlan.recentBubbles(lines: List<RoomLine>): List<RoomLine> {
     if (!includeBubbles) return emptyList()
     val recent = if (historyCount > 0) lines.takeLast(historyCount) else lines
-    return recent.withinBudget(historyTokens) { estimateTokens(it.text) + 4 }
+    return recent.withinBudget(historyTokens) { estimateTokens(it.timed()) + 4 }
 }
 
 internal fun Model.listenWindow(): Int =
@@ -227,3 +227,13 @@ internal fun departureReplyBase(history: List<UIMessage>, model: Model): List<UI
     if (history.lastOrNull()?.role == MessageRole.ASSISTANT)
         history + UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = model.id)
     else history
+
+internal fun RoomLine.timed() = "[${listenTime(time)}] $text"
+
+internal fun List<RoomLine>.timedHistory(): List<UIMessage> {
+    val seen = mutableSetOf<String>()
+    return map { line ->
+        if (!line.own) UIMessage.user(line.timed())
+        else UIMessage.assistant(if (line.batch.isBlank() || seen.add(line.batch)) line.timed() else line.text)
+    }
+}

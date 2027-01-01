@@ -25,7 +25,13 @@ jobs:
         with:
           cache-read-only: false
       - run: chmod +x gradlew
+      - name: Run listening tests only
+        if: contains(github.event.head_commit.message, '[listen-test-only]')
+        run: |
+          ./gradlew :app:testDebugUnitTest --tests me.rerere.rikkahub.listen.ListenTest -x :web:buildWebUi --stacktrace
+          grep '<testsuite ' app/build/test-results/testDebugUnitTest/TEST-me.rerere.rikkahub.listen.ListenTest.xml
       - name: Build trial APK
+        if: "!contains(github.event.head_commit.message, '[listen-test-only]')"
         run: |
           ./gradlew :app:testDebugUnitTest --tests me.rerere.rikkahub.listen.ListenTest :app:assembleDebug -x :web:buildWebUi --stacktrace
           grep '<testsuite ' app/build/test-results/testDebugUnitTest/TEST-me.rerere.rikkahub.listen.ListenTest.xml
@@ -33,7 +39,7 @@ jobs:
           cp app/build/outputs/apk/debug/app-debug.apk trial-apk/huadeng-3.4.0-listen-ai-debug.apk
           sha256sum trial-apk/*.apk > trial-apk/SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
-        if: success()
+        if: success() && !contains(github.event.head_commit.message, '[listen-test-only]')
         with:
           name: huadeng-listen-ai-debug
           path: trial-apk/

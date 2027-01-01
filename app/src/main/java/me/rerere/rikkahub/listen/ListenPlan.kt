@@ -43,7 +43,7 @@ internal data class ToolPreference(val enabled: Boolean = false, val description
 @Serializable
 internal data class RoomLine(
     val own: Boolean, val text: String, val time: Long, val song: String, val progress: Long?,
-    val id: String, val room: String, val peer: String, val uid: String,
+    val id: String, val room: String, val peer: String, val uid: String, val batch: String = "",
 )
 @Serializable
 internal data class ListenRecord(

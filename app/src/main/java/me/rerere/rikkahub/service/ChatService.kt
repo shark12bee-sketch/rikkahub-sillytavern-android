@@ -1441,38 +1441,32 @@ class ChatService(
 
     // ---- 处理消息补全 ----
 
-    private suspend fun listeningExperience(
-        conversation: Conversation, path: List<String>, once: String? = null
-    ): String {
-        val session = KoinJavaComponent.get<me.rerere.rikkahub.listen.ListenSession>(
-            me.rerere.rikkahub.listen.ListenSession::class.java)
-        val key = me.rerere.rikkahub.listen.ListenKey(conversation.id.toString(), conversation.assistantId.toString())
-        return session.brain.experience(key,path,once)
-    }
-
-    internal fun resumeListeningStory(id: Uuid, role: String, path: List<String>, visit: String, trigger: String): Boolean {
+    internal fun appendListeningStory(id: Uuid, role: String, path: List<String>, messageId: Uuid,
+        text: String, trigger: String?, result: (Boolean) -> Unit) {
         val session = sessionManager.getOrCreate(id)
-        fun valid() = session.state.value.let { c ->
-            c.assistantId.toString() == role && c.currentMessages.map { it.id.toString() } == path
-        }
-        if (!valid() || session.getJob()?.isActive == true) return false
         val job = launchGenerationJob(id) {
+            var written = false
             try {
-                if (valid()) handleMessageComplete(id, listenOnce = visit, listenTrigger = trigger, expectedPath = path)
-            } catch (e: Exception) {
-                if (e !is kotlinx.coroutines.CancellationException) addError(e,id,title = "一起听剧情回复失败")
-            }
+                val current = session.state.value
+                if (!session.contentTrusted || current.assistantId.toString() != role ||
+                    current.currentMessages.map { it.id.toString() } != path) return@launchGenerationJob
+                val node = UIMessage.assistant(text).copy(id = messageId).toMessageNode()
+                val next = current.copy(messageNodes = current.messageNodes + node)
+                saveConversation(id, next)
+                val updated = path + messageId.toString()
+                written = session.state.value.currentMessages.map { it.id.toString() } == updated
+                if (written && trigger != null && session.messageQueue.state.value.messages.isEmpty())
+                    handleMessageComplete(id, listenTrigger = trigger, expectedPath = updated)
+            } finally { result(written) }
         }
-        if (tryClaimGeneration(id, job)) return true
-        job.cancel()
-        return false
+        if (!tryClaimGeneration(id,job)) { job.cancel(); result(false) }
     }
 
     private suspend fun handleMessageComplete(
         conversationId: Uuid,
         messageRange: ClosedRange<Int>? = null,
         generationType: GenerationType = GenerationType.NORMAL,
-        listenOnce: String? = null, listenTrigger: String = "", expectedPath: List<String>? = null,
+        listenTrigger: String = "", expectedPath: List<String>? = null,
     ) {
         val settings = settingsStore.awaitLoaded()
         val initialConversation = getConversationFlow(conversationId).value
@@ -1549,10 +1543,6 @@ class ChatService(
             // 自动上下文压缩已全部停用：宁可超出模型上限，也不在用户不知情时改写历史。
             // 只看用户手动压缩留下的检查点，请求窗口从它开始。
 
-            val listenPath = generationMessages.map { it.id.toString() }
-            if (expectedPath != null && expectedPath != listenPath) return
-            val listenMemory = listeningExperience(conversation, listenPath, listenOnce)
-            if (listenOnce != null && listenMemory.isBlank()) return
             if (expectedPath != null && (session.state.value.currentMessages.map { it.id.toString() } != expectedPath ||
                     session.state.value.assistantId != conversation.assistantId)) return
             // 如果不在前台，提前启动前台 Service：异步启动 + 失败兜底，绝不让 Service 启动阻塞/中断生成
@@ -1583,9 +1573,8 @@ class ChatService(
                 generationType = generationType,
                 processingStatus = session.processingStatus,
                 messages = generationMessages,
-                listenMemory = listenMemory,
-                listenTrigger = listenTrigger.takeIf { listenOnce != null },
-                headless = listenOnce != null,
+                listenTrigger = listenTrigger.takeIf { expectedPath != null },
+                headless = expectedPath != null,
                 assistant = assistant,
                 maxSteps = assistant.totalStepsLimit,
                 conversationSystemPrompt = conversation.customSystemPrompt,
@@ -1950,7 +1939,6 @@ class ChatService(
                     conversationId = conversation.id,
                     settings = settings,
                     model = model,
-                    listenMemory = listeningExperience(conversation, conversation.currentMessages.map { it.id.toString() }),
                     messages = messages,
                     assistant = assistant,
                     maxSteps = maxSteps,

@@ -149,10 +149,11 @@ internal class RoomInteraction(
         }
         val selected = answer.select(moment.kind, version - moment.version)
         if (selected.isEmpty()) log(if (answer.messages.isEmpty()) "角色保持沉默" else "已跳过失效的切歌评价")
+        val batch = java.util.UUID.randomUUID().toString()
         selected.forEachIndexed { index, text ->
             if (index > 0) delay(p.gapMs.toLong())
             if (!alive() || selected != answer.select(moment.kind, version - moment.version)) return
-            if (!session.sendReply(text, owner, state.room ?: return) { alive() && selected == answer.select(moment.kind, version - moment.version) }) return
+            if (!session.sendReply(text, batch, owner, state.room ?: return) { alive() && selected == answer.select(moment.kind, version - moment.version) }) return
         }
         answer.wake?.let { schedule(it) }
     }

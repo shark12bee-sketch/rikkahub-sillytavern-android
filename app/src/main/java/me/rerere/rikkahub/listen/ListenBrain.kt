@@ -96,11 +96,15 @@ internal class ListenBrain(
         }
         catch (e: Exception) { ensureActive(); log("一起听记录读取异常，请检查本地存储") }
     }
-    suspend fun experience(key: ListenKey, path: List<String>, once: String? = null): String {
-        ready.await()
-        val snapshot = visits.value
-        if (once != null && snapshot.none { it.id == once && it.belongs(key,path) && it.memory.isNotBlank() }) return ""
-        return snapshot.experience(key,path,once)
+    fun publish(v: Visit, trigger: String? = null) {
+        if (v.memory.isBlank() || v.ended == null || v.stats != null || v.id.startsWith("legacy-")) return
+        updateVisit(v.copy(state = "写入中"))
+        chat.appendListeningStory(Uuid.parse(v.chat),v.role,v.path,Uuid.parse(v.id),v.storyText(),trigger) { ok ->
+            scope.launch {
+                updateVisit(v.copy(enabled = ok, replied = ok && trigger != null,
+                    state = if (ok) "已写入对话" else "对话忙或分支已变化，摘要保留在历史"))
+            }
+        }
     }
     suspend fun details(v: Visit): Visit? = storage { visit(v.id) }?.takeIf {
         it.role == v.role && it.chat == v.chat && it.id == v.id && it.path == v.path
@@ -142,18 +146,28 @@ internal class ListenBrain(
                 }
                 val done = v.copy(memory = summary, enabled = if (v.memory.isEmpty()) exit.inject else v.enabled, state = "已总结")
                 updateVisit(done)
-                if (automatic && exit.mode == "自动总结并回复" && !v.replied && timeline == null &&
-                    session.state.value.binding == null && visits.value.none {
-                        it.chat == v.chat && it.role == v.role && it.started > v.started
-                    } && runCatching { chat.resumeListeningStory(c.id,key.role,v.path,v.id,exit.trigger) }.getOrDefault(false)) {
-                    updateVisit(done.copy(replied = true, state = "已请求剧情回复"))
+                if (automatic && exit.inject) {
+                    val reply = exit.mode == "自动总结并回复" && !v.replied && timeline == null &&
+                        session.state.value.binding == null && visits.value.none {
+                            it.chat == v.chat && it.role == v.role && it.started > v.started
+                        }
+                    publish(done,exit.trigger.takeIf { reply })
                 }
             } catch (e: Exception) {
                 updateVisit(v.copy(state = "总结失败：" + summaryFailure(e,true)))
             } finally { processing.remove(v.id) }
         }
     }
-    private suspend fun preference(role: String) = storage { profile(role).tool }
+    suspend fun preference(role: String) = storage { profile(role).tool }
+    fun toggleTool(role: String, enabled: Boolean) {
+        scope.launch {
+            val saved = storage {
+                val old = profile(role)
+                old.copy(tool = old.tool.copy(enabled = enabled)).also { saveRole(role,it) }
+            }
+            state.value?.takeIf { it.key.role == role }?.let { state.value = it.copy(tool = saved.tool, profile = saved) }
+        }
+    }
     private suspend fun load(key: ListenKey, c: Conversation): ListenRecord {
         guard(c.id.toString() == key.chat && c.assistantId.toString() == key.role, "角色或对话已切换")
         val path = c.branch()
@@ -463,9 +477,6 @@ internal class ListenBrain(
         visits.value = visits.value.filterNot { it.id == v.id }
         return true
     }
-    fun endPending(v: Visit) {
-        if (attach(v)) end("主动结束本次一起听")
-    }
     private fun checkpoint(t: Timeline) {
         val snapshot = t.value
         enqueue { saveVisit(snapshot) }
@@ -530,7 +541,7 @@ internal class ListenBrain(
         val song = if (backfill) v.tracks.lastOrNull { it.time <= message.time }?.song else play?.song
         val line = RoomLine(message.sender == v.uid, message.text, message.time, song.orEmpty(),
             play?.position(SystemClock.elapsedRealtime()),
-            if (message.fallbackId) "${message.time}:${message.text}" else message.id, v.room,v.peer,v.uid)
+            if (message.fallbackId) "${message.time}:${message.text}" else message.id, v.room,v.peer,v.uid,message.batch)
         if (!t.append(line)) return
         checkpoint(t)
         if (v.mayRespond(message.time)) active?.accept(signal,line)

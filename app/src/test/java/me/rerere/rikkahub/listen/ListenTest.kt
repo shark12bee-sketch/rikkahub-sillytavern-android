@@ -403,7 +403,7 @@ class ListenTest {
         val join = Moment(Trigger.Join,null,emptyList())
         val actual = assembleRoom(settings,c,record,join)
         assertTrue(actual.preview().contains("turn-1!"))
-        assertTrue(actual.messages.any { it.plain()=="bubble1" })
+        assertTrue(actual.messages.any { it.plain().endsWith("] bubble1") })
         assertTrue(assembleRoom(settings,c,record,null).preview().contains("turn-1!"))
         val disabled = record.copy(plan=p.copy(rpMode="不携带",summaryRange="不携带",includeBubbles=false))
         assertFalse(assembleRoom(settings,c,disabled,join).preview().contains("bubble1"))
@@ -416,13 +416,22 @@ class ListenTest {
         assertEquals(1,req.trimmed)
     }
 
-    @Test fun exitExperienceIsBranchBoundAndInjectedOnce() {
-        val v = visit().copy(memory="memory",enabled=true,ended=111)
-        val key = ListenKey("chat","role")
-        assertEquals(1,Regex("memory").findAll(listOf(v,v).experience(key,v.path)).count())
-        assertTrue(listOf(v).experience(key,emptyList()).isEmpty())
-        assertTrue(listOf(v).experience(key.copy(chat="other"),v.path).isEmpty())
-        assertTrue(listOf(v.copy(enabled=false)).experience(key,v.path).isEmpty())
+    @Test fun exitMessageIsDatedAndBranchBound() {
+        val v = visit().copy(memory="memory",ended=111)
+        assertTrue(v.belongs(ListenKey("chat","role"),v.path))
+        assertFalse(v.belongs(ListenKey("chat","role"),emptyList()))
+        assertFalse(v.belongs(ListenKey("other","role"),v.path))
+        assertTrue(v.storyText().contains(listenTime(100)))
+        assertTrue(v.storyText().endsWith("memory"))
+    }
+
+    @Test fun timestampsOnlyOnFirstVisiblePartAndEveryUserLine() {
+        val lines = listOf(line(1),line(2),line(3).copy(own=true,batch="a"),
+            line(4).copy(own=true,batch="a"),line(5).copy(own=true,batch="b"))
+        val out = lines.timedHistory().map { it.plain() }
+        assertEquals(listOf(true,true,true,false,true),out.map { it.startsWith("[") })
+        assertEquals("bubble4",lines[3].text)
+        assertTrue(lines.drop(3).timedHistory().first().plain().startsWith("["))
     }
 
     @Test fun toolReviewOnlyOpensTheVisibleOriginAndNeverReplays() {

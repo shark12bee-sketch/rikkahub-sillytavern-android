@@ -4,7 +4,7 @@ internal data class Binding(val conversation: String, val assistant: String, val
 internal enum class Delivery { Pending, Sent, Failed, Received }
 internal data class Bubble(
     val id: String, val sender: String, val text: String, val time: Long, val delivery: Delivery,
-    val remote: Boolean = false, val fallbackId: Boolean = false,
+    val remote: Boolean = false, val fallbackId: Boolean = false, val batch: String = "",
 )
 internal enum class ListenSignal {
     RoomJoined, RoomExited, TrackChanged, PlaybackStateChanged, UserMessageReceived, OwnMessageConfirmed, ConnectionChanged, ScheduledWakeup

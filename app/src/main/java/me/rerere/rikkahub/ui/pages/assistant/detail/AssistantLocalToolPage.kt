@@ -325,7 +325,20 @@ private fun AssistantLocalToolContent(
                 }
             )
         }
+        val listenBrain = org.koin.compose.koinInject<me.rerere.rikkahub.listen.ListenSession>().brain
+        val role = assistant.id.toString()
+        var listenEnabled by remember(role) { mutableStateOf<Boolean?>(null) }
+        LaunchedEffect(role) { listenEnabled = listenBrain.preference(role).enabled }
         CardGroup {
+            switchItem(
+                checked = listenEnabled == true,
+                onCheckedChange = { enabled ->
+                    listenEnabled = enabled
+                    listenBrain.toggleTool(role,enabled)
+                },
+                headlineContent = { Text("网易云一起听") },
+                supportingContent = { Text("允许角色创建一起听准备任务，检阅确认后再开始监听。") },
+            )
             toolItem(
                 option = LocalToolOption.JavascriptEngine,
                 icon = HugeIcons.JavaScript,

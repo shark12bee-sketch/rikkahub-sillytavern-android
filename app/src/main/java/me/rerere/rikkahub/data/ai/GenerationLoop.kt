@@ -137,7 +137,6 @@ class GenerationLoop(
         conversationId: Uuid? = null,
         workspaceCwd: String? = null,
         generationType: me.rerere.rikkahub.data.model.GenerationType = me.rerere.rikkahub.data.model.GenerationType.NORMAL,
-        listenMemory: String = "",
         listenTrigger: String? = null,
         maxTokensOverride: Int? = null,
         // 后台生成（主动消息）：没有界面等用户回答，HITL 工具不挂起而是直接判为拒绝
@@ -341,8 +340,7 @@ class GenerationLoop(
     }
     val statusTrackedTools = trackStatus(toolsInternal)
     // ── 预构建：system 消息列表（循环不变，移到外面）──
-    val prebuiltSystemMessages = buildCachedSystemPrompt(assistant, settings, messages, memories ?: emptyList(), conversationSystemPrompt, tools, model, context, conversationRepo) +
-        if (listenMemory.isBlank()) emptyList() else listOf(UIMessage.system(listenMemory))
+    val prebuiltSystemMessages = buildCachedSystemPrompt(assistant, settings, messages, memories ?: emptyList(), conversationSystemPrompt, tools, model, context, conversationRepo)
 
     // Recent Chats 每轮只构建一次（agentic 循环每步复用）：底层查询会反序列化 10 个会话的
     // 全部消息节点，每步重查是纯浪费；内容精度只到日期，单轮内复用完全安全

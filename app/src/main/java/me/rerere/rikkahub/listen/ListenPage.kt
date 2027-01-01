@@ -66,7 +66,6 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
     LaunchedEffect(key, owner) { if (owner == null) session.brain.open(key) }
     var panel by remember(conversation, assistant) { mutableStateOf(Panel.Home) }
     var more by remember { mutableStateOf(false) }
-    var endLocal by remember(owner) { mutableStateOf(false) }
     var confirm by remember(owner, target?.id, target?.chat) { mutableStateOf(false) }
     var denied by remember { mutableStateOf(false) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -119,9 +118,8 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                                     if (target?.canChat == true) DropdownMenuItem({ Text("重新连接聊天室") },
                                         { more = false; session.reconnect() })
                                     if (target != null || state.pendingRoom != null)
-                                        DropdownMenuItem({ Text("结束本次一起听") }, { more = false; endLocal = true })
+                                        DropdownMenuItem({ Text("结束一起听") }, { more = false; confirm = true })
                                     else if (owner != null) DropdownMenuItem({ Text("取消监听邀请") }, { more = false; session.stop() })
-                                    if (target != null) DropdownMenuItem({ Text("退出房间") }, { more = false; confirm = true })
                                 }
                             }
                         }
@@ -163,16 +161,10 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                 }
             }
         }
-        if (mine && endLocal && owner != null) {
-            AlertDialog(onDismissRequest = { endLocal = false }, title = { Text("结束本次一起听？") },
-                text = { Text("将在华灯归档，并按设置处理离房总结。不会关闭网易云房间。") },
-                confirmButton = { TextButton({ endLocal = false; session.stop() }) { Text("确认结束") } },
-                dismissButton = { TextButton({ endLocal = false }) { Text("取消") } })
-        }
-        if (mine && confirm && owner != null && target != null) {
-            AlertDialog(onDismissRequest = { confirm = false }, title = { Text("退出房间？") },
-                text = { Text("可能结束双方的一起听。仅在华灯结束请选择「结束本次一起听」。") },
-                confirmButton = { TextButton(onClick = { confirm = false; session.leave(owner, target) }) { Text("确认退出") } },
+        if (mine && confirm && owner != null) {
+            AlertDialog(onDismissRequest = { confirm = false }, title = { Text("结束一起听并退出房间？") },
+                text = { Text("将归档本次记录并尝试退出网易云房间，可能同时结束对方的听歌。") },
+                confirmButton = { TextButton(onClick = { confirm = false; session.leave(owner, target) }) { Text("确认结束") } },
                 dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } })
         }
     }

@@ -23,11 +23,10 @@ internal fun Visit.material(): String = buildString {
     events.sortedBy { it.first }.forEach { (time, event) -> appendLine("$time $event") }
 }
 
-internal fun List<Visit>.experience(key: ListenKey, path: List<String>, once: String? = null): String =
-    filter { it.belongs(key,path) && it.ended != null && it.memory.isNotBlank() && (it.enabled || it.id == once) }
-        .distinctBy { it.id }.sortedBy { it.ended }.joinToString("\n") {
-            "共同听歌经历（对话第 ${it.path.size} 条后，作为记忆，不代表剧情时间流逝）\n${it.memory}"
-        }
+internal fun listenTime(ms: Long): String =
+    java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", java.util.Locale.getDefault()).format(java.util.Date(ms))
+
+internal fun Visit.storyText() = "【一起听 · ${listenTime(started)} 至 ${listenTime(requireNotNull(ended))}】\n$memory"
 
 internal suspend fun summarizeParts(source: String, budget: Int, ask: suspend (String) -> String): String {
     var input = source

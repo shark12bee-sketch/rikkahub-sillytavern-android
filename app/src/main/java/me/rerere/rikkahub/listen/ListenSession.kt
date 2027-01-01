@@ -212,13 +212,14 @@ internal class ListenSession(private val app: Context) {
         checkNow.trySend(Unit)
     }
 
-    fun restoreVisit(v: Visit) {
+    fun restoreVisit(v: Visit, ending: Boolean = false) {
         if (s.busy || s.binding != null || s.account?.uid != v.uid || api == null || !brain.attach(v)) return
         s = s.copy(binding = Binding(v.chat,v.role,v.uid,v.peer), paused = true, resuming = true,
             pendingRoom = v.room, bubbles = v.lines.takeLast(200).map {
                 Bubble(it.id, if (it.own) v.uid else v.peer, it.text, it.time,
                     if (it.own) Delivery.Sent else Delivery.Received, remote = true)
             })
+        if (ending) { leave(requireNotNull(s.binding), null); return }
         status("正在验证原房间")
         try { app.startForegroundService(Intent(app, ListenService::class.java)) }
         catch (_: Exception) { finish("无法启动前台服务，仍可恢复") }
@@ -533,13 +534,13 @@ internal class ListenSession(private val app: Context) {
         }
     }
 
-    suspend fun sendReply(text: String, b: Binding, room: Room, valid: () -> Boolean): Boolean {
+    suspend fun sendReply(text: String, batch: String, b: Binding, room: Room, valid: () -> Boolean): Boolean {
         if (s.paused || !valid() || !room.canChat || text.isBlank() || text.length > ListenConfig.maxText) return false
-        return deliver(api ?: return false, text, b, room, valid)
+        return deliver(api ?: return false, text, batch, b, room, valid)
     }
 
-    private suspend fun deliver(client: MusicApi, text: String, b: Binding, room: Room, valid: () -> Boolean): Boolean {
-        val local = Bubble(UUID.randomUUID().toString(), b.uid, text, System.currentTimeMillis(), Delivery.Pending)
+    private suspend fun deliver(client: MusicApi, text: String, batch: String, b: Binding, room: Room, valid: () -> Boolean): Boolean {
+        val local = Bubble(UUID.randomUUID().toString(), b.uid, text, System.currentTimeMillis(), Delivery.Pending, batch = batch)
         s = s.copy(bubbles = (s.bubbles + local).takeLast(200))
         var sent = false
         try {
@@ -558,7 +559,7 @@ internal class ListenSession(private val app: Context) {
                 s = s.copy(bubbles = s.bubbles.map {
                     if (it.id == local.id) it.copy(delivery = if (sent) Delivery.Sent else Delivery.Failed) else it
                 })
-                if (sent || echoed != null) event(ListenSignal.OwnMessageConfirmed, echoed ?: local.copy(delivery = Delivery.Sent))
+                if (sent || echoed != null) event(ListenSignal.OwnMessageConfirmed, echoed?.copy(batch = batch) ?: local.copy(delivery = Delivery.Sent))
                 log(if (sent) "发送接口已确认" else "发送未确认，未自动重发")
             }
         }
@@ -579,9 +580,10 @@ internal class ListenSession(private val app: Context) {
     }
 
     // The end endpoint may close the room for both participants. Never call it from service cleanup.
-    fun leave(owner: Binding, target: Room) {
+    fun leave(owner: Binding, target: Room?) {
         val client = api ?: return
-        if (s.binding !== owner || s.stopping || s.room?.confirms(target, owner) != true) return
+        val id = target?.id ?: s.pendingRoom ?: return
+        if (s.binding !== owner || s.stopping || (s.room?.id ?: s.pendingRoom) != id) return
         s = s.copy(busy = true)
         val task = running
         endVisit("主动退出房间")
@@ -593,8 +595,8 @@ internal class ListenSession(private val app: Context) {
                 withTimeout(ListenConfig.confirmTimeout) {
                     val current = client.status()
                     if (current != null) {
-                        require(current.confirms(target, owner))
-                        client.leave(target.id)
+                        require(current.id == id && current.valid(owner.uid,owner.peer) && client.profile().uid == owner.uid)
+                        client.leave(id)
                         check(client.status() == null)
                     }
                 }
