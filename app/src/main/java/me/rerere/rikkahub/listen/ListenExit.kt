@@ -13,6 +13,7 @@ internal data class ExitPlan(
 internal fun Visit.material(): String = buildString {
     appendLine("起止时间 $started 至 $ended，共播放 ${tracks.sumOf { it.played }} 毫秒。以下时间与进度单位为毫秒。")
     val events = mutableListOf<Pair<Long,String>>()
+    actions.forEach { events += it.substringBefore(' ').toLong() to it.substringAfter(' ') }
     tracks.forEach { t ->
         events += t.time to "歌曲 ${t.song} ${t.name} ${t.artist}，实际播放估计 ${t.played}"
         t.actions.forEach { events += (it.substringBefore(' ').toLongOrNull() ?: t.time) to it.substringAfter(' ') }

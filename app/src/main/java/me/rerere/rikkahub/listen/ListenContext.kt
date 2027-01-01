@@ -4,6 +4,7 @@ import kotlin.uuid.Uuid
 import kotlinx.serialization.json.JsonPrimitive
 import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.inferContextWindowTokens
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
 import me.rerere.rikkahub.data.ai.withoutCustomThoughtForRequest
@@ -22,6 +23,7 @@ internal fun ListenPlan.modelFor(s: Settings, c: Conversation, summary: Boolean)
 }
 
 private fun List<UIMessage>.rounds(n: Int): List<UIMessage> {
+    if (n == 0) return this
     var remaining = n
     for (i in indices.reversed()) if (this[i].role == MessageRole.USER && --remaining == 0) return drop(i)
     return this
@@ -38,8 +40,8 @@ private fun Conversation.history(p: ListenPlan, summary: Boolean, s: Settings, a
     if (!summary && p.rpMode == "不携带") return emptyList()
     val selected = currentMessages.filter { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT }
     val scope = when {
-        !summary && p.rpMode == "最近轮次" -> selected.rounds(p.rpRounds)
-        !summary -> selected.asReversed().takeWhileBudget(p.rpTokens).asReversed()
+        !summary -> selected.rounds(p.rpRounds)
+        p.summaryRange == "不携带" -> emptyList()
         p.summaryRange == "最近轮次" -> selected.rounds(p.summaryRounds)
         p.summaryRange == "自定义楼层" -> selected.drop(p.from - 1).take((p.to - p.from + 1).coerceAtLeast(0))
         else -> selected
@@ -54,17 +56,15 @@ private fun Conversation.history(p: ListenPlan, summary: Boolean, s: Settings, a
         if (custom != null) text = text.replace(custom, "")
         if (text.isBlank()) null else if (it.role == MessageRole.USER) UIMessage.user(text) else UIMessage.assistant(text)
     }
-    return if (p.regex == "继承") messages.forPromptRegexes(s, a, a.modeInjectionIds) else messages
+    val cleaned = if (p.regex == "继承") messages.forPromptRegexes(s, a, a.modeInjectionIds) else messages
+    return cleaned.withinBudget(if (summary) p.summaryTokens else p.rpTokens) { estimateTokens(it.plain()) + 4 }
 }
 
-private fun List<UIMessage>.takeWhileBudget(tokens: Int): List<UIMessage> {
-    var left = tokens
-    return takeWhile { left -= estimateTokens(it.plain()) + 4; left >= 0 }
-}
-
-internal data class RoomRequest(val model: Model, val messages: List<UIMessage>, val maxTokens: Int) {
+internal data class RoomRequest(val model: Model, val messages: List<UIMessage>, val maxTokens: Int,
+    val trimmed: Int = 0) {
     fun preview() = buildString {
         appendLine("${model.displayName.ifBlank { model.modelId }} · 约 ${messages.sumOf { estimateTokens(it.plain()) + 4 }} tokens")
+        if (trimmed > 0) appendLine("为适应模型上下文，已省略最早的 $trimmed 条历史")
         messages.forEachIndexed { i, m -> appendLine("\n${i + 1} · ${m.role}\n${m.plain()}") }
     }
 }
@@ -118,7 +118,7 @@ internal fun assembleRoom(
         if (!summary && p.injection.isNotBlank()) appendLine(p.injection)
         if (memory.isNotBlank()) appendLine("角色记忆：$memory")
         if (summary && p.rolling) conversation.rollingContextSummary?.content?.let { appendLine("已有摘要：$it") }
-        if ((if (summary) p.reuse else p.useSummary) && record.summary.isNotBlank()) appendLine("剧情摘要：${record.summary}")
+        if (summary && p.reuse && record.summary.isNotBlank()) appendLine("剧情摘要：${record.summary}")
     }
     val history = conversation.history(p, summary, selectedSettings, assistant)
     val messages = mutableListOf(UIMessage.system(header))
@@ -126,8 +126,7 @@ internal fun assembleRoom(
     if (moment != null) {
         val eventIds = moment.messages.map { it.id }.toSet()
         val prior = record.history.filterNot { it.id in eventIds && it.room == moment.messages.firstOrNull()?.room }
-        val recent = if (p.historyTokens > 0) prior.withinBudget(p.historyTokens) { estimateTokens(it.text) + 4 }
-            else prior.takeLast(p.historyCount)
+        val recent = p.recentBubbles(prior)
         recent.forEach { messages += if (it.own) UIMessage.assistant(it.text) else UIMessage.user(it.text) }
         messages += UIMessage.user(buildString {
             moment.playback?.let {
@@ -165,12 +164,45 @@ internal fun assembleRoom(
         override fun inc(chatKey: String?, name: String) = get(chatKey, name).orEmpty()
         override fun dec(chatKey: String?, name: String) = get(chatKey, name).orEmpty()
     })
-    val expanded = injected.map { msg ->
+    val ordered = injected.toMutableList()
+    if (!summary && p.useSummary && record.summary.isNotBlank()) {
+        val start = ordered.indexOfFirst { it.role != MessageRole.SYSTEM && !it.isSynthetic }
+        ordered.add(if (start < 0) ordered.size else start, UIMessage.system("剧情摘要：${record.summary}"))
+    }
+    val expanded = ordered.map { msg ->
         if (msg.role != MessageRole.SYSTEM && !msg.isSynthetic) msg
         else {
             val text = outlets.entries.fold(msg.plain()) { t, (k,v) -> t.replace("{{outlet::$k}}", v) }
             msg.copy(parts = listOf(UIMessagePart.Text(engine.substitute(text, ctx))))
         }
     }
-    return RoomRequest(model, expanded, if (summary) p.summaryLimit else 512)
+    // Only original history turns can be dropped. Preserve instructions, injections and the live event.
+    val removable = messages.drop(1).dropLast(1).mapTo(hashSetOf()) { it.id }
+    return RoomRequest(model, expanded, if (summary) p.summaryLimit else 512).fitWindow(removable)
+
+}
+
+internal fun ListenPlan.recentBubbles(lines: List<RoomLine>): List<RoomLine> {
+    if (!includeBubbles) return emptyList()
+    val recent = if (historyCount > 0) lines.takeLast(historyCount) else lines
+    return recent.withinBudget(historyTokens) { estimateTokens(it.text) + 4 }
+}
+
+internal fun Model.listenWindow(): Int =
+    contextWindowTokens?.takeIf { it > 0 } ?: inferContextWindowTokens(modelId)
+    ?: contextLength.takeIf { it > 0 } ?: Int.MAX_VALUE
+
+internal fun RoomRequest.fitWindow(removable: Set<Uuid>): RoomRequest {
+    val available = model.listenWindow().toLong() - maxTokens - 32
+    val costs = messages.map { estimateTokens(it.plain()) + 4 }
+    var total = costs.sumOf { it.toLong() }
+    if (total <= available) return this
+    val kept = messages.filterIndexed { index, message ->
+        if (total > available && message.id in removable) {
+            total -= costs[index]
+            false
+        } else true
+    }
+    guard(total <= available, "固定提示词与事件超过模型上下文，请精简设置或更换模型")
+    return copy(messages = kept, trimmed = messages.size - kept.size)
 }

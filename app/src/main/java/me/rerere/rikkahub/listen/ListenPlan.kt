@@ -19,12 +19,12 @@ internal data class ListenPlan(
     val replaceCard: Boolean = false, val persona: String = "继承", val user: String = "",
     val preset: String = "", val books: Set<String> = emptySet(), val excluded: Set<String> = emptySet(),
     val modes: Set<String> = emptySet(), val injection: String = "",
-    val memory: Boolean = false, val useSummary: Boolean = true, val rpMode: String = "不携带", val rpRounds: Int = 3, val rpTokens: Int = 1500,
-    val historyCount: Int = 16, val historyTokens: Int = 0, val regex: String = "关闭",
+    val memory: Boolean = false, val useSummary: Boolean = true, val rpMode: String = "不携带", val rpRounds: Int = 3, val rpTokens: Int = 0,
+    val includeBubbles: Boolean = true, val historyCount: Int = 0, val historyTokens: Int = 0, val regex: String = "关闭",
     val strip: String = "", val outputStrip: String = "",
     val before: Int = 1, val after: Int = 1,
     val summarySystem: String = DEFAULT_STORY, val instruction: String = "",
-    val summaryRange: String = "最近轮次", val summaryRounds: Int = 10,
+    val summaryRange: String = "最近轮次", val summaryRounds: Int = 10, val summaryTokens: Int = 0,
     val from: Int = 1, val to: Int = 100, val summaryLimit: Int = 800,
     val summaryCard: Boolean = true, val summaryPersona: Boolean = true, val summaryWorld: Boolean = false,
     val rolling: Boolean = false, val reuse: Boolean = false, val clean: Boolean = true,
@@ -100,6 +100,7 @@ internal fun parseAnswer(raw: String, p: ListenPlan, song: Boolean, forbidden: L
 }
 
 internal fun <T> List<T>.withinBudget(budget: Int, cost: (T) -> Int): List<T> {
+    if (budget == 0) return this
     var left = budget
     var first = size
     while (first > 0) {
@@ -147,3 +148,12 @@ internal fun summaryFailure(e: Exception, modelStage: Boolean = false): String {
         else -> "模型调用未完成，请检查供应商连接，或换一个总结模型重试"
     }
 }
+
+
+// v2 and early v3 encoded defaults. A positive token budget previously superseded the count.
+internal fun ListenPlan.migrateRanges(): ListenPlan = copy(
+    rpRounds = if (rpMode == "Token 预算") 0 else rpRounds,
+    rpTokens = if (rpMode == "Token 预算") rpTokens else 0,
+    includeBubbles = historyTokens > 0 || historyCount > 0,
+    historyCount = if (historyTokens > 0) 0 else historyCount,
+)

@@ -299,6 +299,7 @@ internal fun ColumnScope.ReviewContent(
                 RoleEditor(p, models) { p = it }
             }
             PlanEditor(p, s, models) { p = it }
+            if (state.binding == null) {
             GroupTitle("网易云账号")
             Group {
                 Section("账号与邀请", HugeIcons.UserCircle, state.account?.name ?: "未登录", first = true) {
@@ -319,14 +320,34 @@ internal fun ColumnScope.ReviewContent(
                 }
             }
         }
+            }
         if (!valid) Text("请检查时间区间、楼层和正则表达式。", color = MaterialTheme.colorScheme.error)
         Primary("保存设置", Modifier.fillMaxWidth().padding(vertical = 8.dp),
             valid && !r.busy && !state.busy && (state.account == null || peer.isEmpty() || validPeer)) {
             brain.save(r.copy(record = rec.copy(plan = p), tool = tool), explicit = true)
-            if (state.account != null && (peer != state.peer || auto != state.autoAccept))
+            if (state.binding == null && state.account != null && (peer != state.peer || auto != state.autoAccept))
                 session.saveInvitation(peer, auto)
             back()
         }
+        return
+    }
+    val visits by brain.visits.collectAsStateWithLifecycle()
+    val pending = visits.firstOrNull { it.ended == null && it.role == r.key.role && it.chat == r.key.chat }
+    if (pending != null) {
+        var end by remember(pending.id) { mutableStateOf(false) }
+        GroupTitle("上次一起听待恢复")
+        Caption("保留了 ${pending.tracks.size} 首歌曲和 ${pending.lines.size} 条气泡。恢复时会重新核对账号和房间。")
+        val same = pending.belongs(r.key,path)
+        if (!same) Caption("请回到发起一起听的原对话分支。")
+        if (state.account?.uid != pending.uid) Caption("请在设置中登录原陪听账号。")
+        if (state.status != "未监听") Caption(state.status)
+        Primary("恢复监听", Modifier.fillMaxWidth(), same && state.account?.uid == pending.uid && !state.busy) {
+            session.restoreVisit(pending)
+        }
+        Action("结束本次一起听", enabled = same) { end = true }
+        if (end) AlertDialog(onDismissRequest = { end = false }, title = { Text("结束并归档本次一起听？") },
+            confirmButton = { TextButton({ end = false; brain.endPending(pending) }) { Text("确认结束") } },
+            dismissButton = { TextButton({ end = false }) { Text("取消") } })
         return
     }
     val ready = state.account != null && state.peer.validPeer(state.account.uid) && !state.busy
@@ -335,14 +356,14 @@ internal fun ColumnScope.ReviewContent(
         m.displayName.ifBlank { m.modelId }
     }.getOrDefault("模型不可用")
     val range = when (plan.summaryRange) {
-        "最近轮次" -> "最近 ${plan.summaryRounds} 轮"
+        "最近轮次" -> if (plan.summaryRounds == 0) "轮数不限" else "最近 ${plan.summaryRounds} 轮"
         "自定义楼层" -> "第 ${plan.from}–${plan.to} 层"
         else -> plan.summaryRange
     }
-    val history = when (plan.rpMode) {
-        "最近轮次" -> "最近 ${plan.rpRounds} 轮"
-        "不携带" -> "不带主对话"
-        else -> "${plan.rpTokens} tokens"
+    val history = when {
+        plan.rpMode == "不携带" -> "不携带"
+        else -> listOfNotNull(plan.rpRounds.takeIf { it > 0 }?.let { "最近 $it 轮" },
+            plan.rpTokens.takeIf { it > 0 }?.let { "$it tokens" }).joinToString(" · ").ifEmpty { "不限" }
     }
     var preview by remember(r.key) { mutableStateOf<Boolean?>(null) }
     val draft = r.copy(record = rec.copy(summary = summary))
@@ -393,7 +414,6 @@ internal fun ColumnScope.ReviewContent(
                 }
             }
         }
-        val visits by brain.visits.collectAsStateWithLifecycle()
         val ended = visits.filter { it.ended != null && it.belongs(r.key, path) }
         if (ended.isNotEmpty()) Group {
             Section("离房经历", first = true) {
@@ -424,7 +444,7 @@ internal fun ColumnScope.ReviewContent(
             Section("入房请求", open = preview == false,
                 toggle = { preview = if (preview == false) null else false }) {
                 RequestPreview(previewRequest, draft, chat, false, "", "弹幕模型    " +
-                    if (plan.ai) modelLabel(false) else "仅手动发送 · ${modelLabel(false)}",
+                    if (plan.ai) modelLabel(false) else "仅监听 · ${modelLabel(false)}",
                     "$history · 世界书 ${plan.books.size} 本 · 预设 ${plan.preset.ifBlank { "无" }}")
             }
         }
@@ -490,11 +510,16 @@ private fun PlanEditor(p: ListenPlan, s: Settings, models: Map<String, String>, 
             }
         }
         Section("对话、弹幕与歌词范围", HugeIcons.Message01) {
-            Pick("主对话", p.rpMode, choices("不携带","最近轮次","Token 预算")) { set(p.copy(rpMode = it)) }
-            if (p.rpMode == "最近轮次") NumberField("最近轮次", p.rpRounds, 1..1000) { set(p.copy(rpRounds = it)) }
-            if (p.rpMode == "Token 预算") NumberField("历史 Token", p.rpTokens, 1..500000) { set(p.copy(rpTokens = it)) }
-            NumberField("最近弹幕条数", p.historyCount, 0..1000) { set(p.copy(historyCount = it)) }
-            NumberField("弹幕 Token · 0 按条数", p.historyTokens, 0..100000) { set(p.copy(historyTokens = it)) }
+            Toggle("携带主对话", p.rpMode != "不携带") { set(p.copy(rpMode = if (it) "携带" else "不携带")) }
+            if (p.rpMode != "不携带") {
+                NumberField("主对话轮数 · 0 表示不限", p.rpRounds, 0..Int.MAX_VALUE) { set(p.copy(rpRounds = it)) }
+                NumberField("主对话 Token · 0 表示不限", p.rpTokens, 0..Int.MAX_VALUE) { set(p.copy(rpTokens = it)) }
+            }
+            Toggle("携带本次弹幕历史", p.includeBubbles) { set(p.copy(includeBubbles = it)) }
+            if (p.includeBubbles) {
+                NumberField("弹幕条数 · 0 表示不限", p.historyCount, 0..Int.MAX_VALUE) { set(p.copy(historyCount = it)) }
+                NumberField("弹幕 Token · 0 表示不限", p.historyTokens, 0..Int.MAX_VALUE) { set(p.copy(historyTokens = it)) }
+            }
             NumberField("歌词前行数", p.before, 0..10) { set(p.copy(before = it)) }
             NumberField("歌词后行数", p.after, 0..10) { set(p.copy(after = it)) }
             Pick("消息清理", p.regex, choices("关闭","继承","自定义")) { set(p.copy(regex = it)) }
@@ -507,8 +532,9 @@ private fun PlanEditor(p: ListenPlan, s: Settings, models: Map<String, String>, 
             Field("总结系统提示词", p.summarySystem) { set(p.copy(summarySystem = it)) }
             Action("恢复默认") { set(p.copy(summarySystem = DEFAULT_STORY)) }
             Field("附加要求", p.instruction) { set(p.copy(instruction = it)) }
-            Pick("输入范围", p.summaryRange, choices("全部有效上下文","最近轮次","自定义楼层")) { set(p.copy(summaryRange = it)) }
-            if (p.summaryRange == "最近轮次") NumberField("最近轮次", p.summaryRounds, 1..5000) { set(p.copy(summaryRounds = it)) }
+            Pick("输入范围", p.summaryRange, choices("不携带","全部有效上下文","最近轮次","自定义楼层")) { set(p.copy(summaryRange = it)) }
+            if (p.summaryRange == "最近轮次") NumberField("总结轮数 · 0 表示不限", p.summaryRounds, 0..Int.MAX_VALUE) { set(p.copy(summaryRounds = it)) }
+            if (p.summaryRange != "不携带") NumberField("总结历史 Token · 0 表示不限", p.summaryTokens, 0..Int.MAX_VALUE) { set(p.copy(summaryTokens = it)) }
             if (p.summaryRange == "自定义楼层") {
                 NumberField("起始楼层", p.from, 1..500000) { set(p.copy(from = it)) }
                 NumberField("结束楼层", p.to, 1..500000) { set(p.copy(to = it)) }

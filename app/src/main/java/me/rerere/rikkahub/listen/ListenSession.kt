@@ -33,7 +33,8 @@ internal class ListenSession(private val app: Context) {
     private var channel: Job? = null
     private val gate = ChannelGate()
     private var attemptJob: Job? = null
-    private var sending: Job? = null
+    private val checkNow = Channel<Unit>(Channel.CONFLATED)
+    private var syncAck: CompletableDeferred<Unit>? = null
     private var accept: CompletableDeferred<Boolean>? = null
     private var restored = false
     private val handled = mutableSetOf<String>()
@@ -197,6 +198,32 @@ internal class ListenSession(private val app: Context) {
         } catch (_: Exception) { finish("无法启动前台服务") }
     }
 
+    fun pause() {
+        if (s.room == null || s.paused || s.stopping) return
+        s = s.copy(paused = true)
+        brain.pause()
+        status("已暂停监听，保留房间连接")
+    }
+
+    fun resume() {
+        if (s.binding == null || !s.paused || s.resuming || s.stopping) return
+        s = s.copy(resuming = true)
+        status("正在验证原房间")
+        checkNow.trySend(Unit)
+    }
+
+    fun restoreVisit(v: Visit) {
+        if (s.busy || s.binding != null || s.account?.uid != v.uid || api == null || !brain.attach(v)) return
+        s = s.copy(binding = Binding(v.chat,v.role,v.uid,v.peer), paused = true, resuming = true,
+            pendingRoom = v.room, bubbles = v.lines.takeLast(200).map {
+                Bubble(it.id, if (it.own) v.uid else v.peer, it.text, it.time,
+                    if (it.own) Delivery.Sent else Delivery.Received, remote = true)
+            })
+        status("正在验证原房间")
+        try { app.startForegroundService(Intent(app, ListenService::class.java)) }
+        catch (_: Exception) { finish("无法启动前台服务，仍可恢复") }
+    }
+
     fun runIn(service: CoroutineScope, done: () -> Unit) {
         if (running?.isActive == true) return
         val client = api
@@ -230,8 +257,14 @@ internal class ListenSession(private val app: Context) {
         var music: Job? = null
         var misses = 0
         var missesAfterAccept = 0
+        checkNow.tryReceive()
         while (isActive) {
             try {
+                val verifying = s.resuming
+                if (verifying && client.profile().uid != b.uid) {
+                    log("陪听账号已变化，请重新登录原账号")
+                    break
+                }
                 val room = try {
                     client.status().also { misses = 0 }
                 } catch (e: Exception) {
@@ -239,7 +272,7 @@ internal class ListenSession(private val app: Context) {
                     throw e
                 }
                 if (room == null) {
-                    if (s.room != null) { brain.end("房间已结束"); log("房间已结束"); break }
+                    if (s.room != null || s.pendingRoom != null) { brain.end("房间已结束"); log("房间已结束"); break }
                     if (joining != null && ++missesAfterAccept <= 3) {
                         delay(2000)
                         continue
@@ -274,7 +307,12 @@ internal class ListenSession(private val app: Context) {
                         log(if (yes == false) "已忽略邀请" else "邀请已过期")
                     }
                 } else {
-                    val expected = s.room?.id ?: joining
+                    val expected = s.room?.id ?: s.pendingRoom ?: joining
+                    if (room.id == expected && (room.members.size < 2 || room.members.any { it.uid.isBlank() })) {
+                        // An incomplete member snapshot is not proof that the room has ended.
+                        if (s.room != null && !s.paused) pause()
+                        throw ListenError("房间成员信息暂缺")
+                    }
                     if ((expected != null && expected != room.id) || !room.valid(b.uid, b.peer)) {
                         brain.end("房间或成员变化")
                         log("房间或成员不符，已停止收发")
@@ -285,8 +323,10 @@ internal class ListenSession(private val app: Context) {
                         if (handled.add(room.id)) persist(client)
                         joining = null
                         log("房间成员验证通过")
-                        brain.begin(b, room)
-                        event(ListenSignal.RoomJoined)
+                        if (s.pendingRoom == null) {
+                            brain.begin(b, room)
+                            event(ListenSignal.RoomJoined)
+                        }
                     }
                     if (room.chat != s.room?.chat) { stopChannel() }
                     s = s.copy(room = room)
@@ -294,15 +334,34 @@ internal class ListenSession(private val app: Context) {
                         channel = launch { receive(client, b, room) }
                     }
                     if (music == null) music = launch { followMusic(client, b, room.id) }
-                    status(if (!room.canChat) "已入房，聊天室 ID 不可用" else "已入房")
+                    if (verifying) {
+                        val ack = CompletableDeferred<Unit>()
+                        syncAck = ack
+                        try {
+                            refresh?.trySend(Unit)
+                            check(withTimeoutOrNull(ListenConfig.confirmTimeout) { ack.await() } != null)
+                        } finally { syncAck = null }
+                        ensureActive()
+                        if (s.binding !== b || s.stopping) break
+                        if (brain.resume(b,room)) {
+                            s = s.copy(paused = false, resuming = false, pendingRoom = null)
+                            if (room.canChat) reconnect() // SDK requests missed history on connect.
+                            status("已恢复监听")
+                        } else {
+                            s = s.copy(resuming = false)
+                            status("无法恢复，请检查原对话分支")
+                        }
+                    } else if (s.paused) status("已暂停监听，保留房间连接")
+                    else status(if (!room.canChat) "已入房，聊天室 ID 不可用" else "已入房")
                 }
                 attempts = 0
-                delay(if (room == null) ListenConfig.inboxPoll else ListenConfig.roomPoll)
+                withTimeoutOrNull(if (room == null) ListenConfig.inboxPoll else ListenConfig.roomPoll) { checkNow.receive() }
             } catch (e: Exception) {
                 ensureActive()
                 if (expired(e)) throw e
-                status("连接异常，退避重试 · " + problem(e))
-                delay(ListenConfig.retry(attempts++))
+                if (s.resuming) s = s.copy(resuming = false)
+                status((if (s.paused) "暂时无法确认房间，仍暂停 · " else "连接异常，退避重试 · ") + problem(e))
+                withTimeoutOrNull(ListenConfig.retry(attempts++)) { checkNow.receive() }
             }
         }
         music?.cancelAndJoin()
@@ -353,6 +412,7 @@ internal class ListenSession(private val app: Context) {
         try {
             while (isActive && s.binding === b && s.room?.id == id) {
                 val wait = try {
+                    val awaiting = syncAck
                     val sample = client.playback(id)
                     val old = s.playback
                     val now = SystemClock.elapsedRealtime()
@@ -382,7 +442,8 @@ internal class ListenSession(private val app: Context) {
                         }
                     }
                     failures = 0
-                    wake.tryReceive()
+                    awaiting?.complete(Unit)
+                    if (awaiting === syncAck) wake.tryReceive()
                     current.pollDelay(now)
                 } catch (e: Exception) {
                     ensureActive()
@@ -459,30 +520,14 @@ internal class ListenSession(private val app: Context) {
         val next = s.bubbles.received(msg, b.uid)
         if (next === s.bubbles) return
         s = s.copy(bubbles = next)
-        if (data.str("history") != "true" && msg.sender == b.peer) {
+        if (!s.paused && data.str("history") != "true" && msg.sender == b.peer) {
             event(ListenSignal.UserMessageReceived, msg)
             if (SystemClock.elapsedRealtime() - (s.playback?.checked ?: 0) > 3500L) refresh?.trySend(Unit)
         } else if (msg.sender == b.peer) brain.accept(ListenSignal.ConnectionChanged, msg)
     }
 
-    fun send(text: String, owner: Binding?, expected: Room?): Boolean {
-        val room = s.room ?: return false
-        val client = api ?: return false
-        val b = s.binding ?: return false
-        if (owner !== b || expected == null || !room.confirms(expected, b) || !room.canChat ||
-            s.stopping || sending?.isActive == true || text.isBlank() || text.length > ListenConfig.maxText) return false
-        val now = System.currentTimeMillis()
-        if (s.bubbles.any { it.sender == b.uid && it.text == text && now - it.time in 0..1500 }) {
-            log("已拦截重复发送")
-            return false
-        }
-        sending = accountScope.launch { deliver(client, text, b, room) { true } }
-        return true
-    }
-
     suspend fun sendReply(text: String, b: Binding, room: Room, valid: () -> Boolean): Boolean {
-        sending?.join()
-        if (!valid() || !room.canChat || text.isBlank() || text.length > ListenConfig.maxText) return false
+        if (s.paused || !valid() || !room.canChat || text.isBlank() || text.length > ListenConfig.maxText) return false
         return deliver(api ?: return false, text, b, room, valid)
     }
 
@@ -513,10 +558,9 @@ internal class ListenSession(private val app: Context) {
 
     fun stop() {
         if (s.binding == null || s.stopping) return
-        brain.end()
+        brain.end("主动结束本次一起听")
         s = s.copy(stopping = true)
         status("正在停止")
-        sending?.cancel()
         running?.cancel()
         if (running == null) finish("已停止监听")
     }
@@ -552,17 +596,16 @@ internal class ListenSession(private val app: Context) {
 
     fun finish(label: String) {
         if (s.binding == null) return
-        sending?.cancel()
         gate.advance()
         channel?.cancel()
         channel = null
         attemptJob = null
         accept = null
         joining = null
-        brain.end()
-        if (s.room != null) event(ListenSignal.RoomExited)
+        brain.interrupt()
+        if (s.room != null && !s.paused && s.stopping) event(ListenSignal.RoomExited)
         status(label)
-        s = s.copy(binding = null, reception = Reception.Idle, stopping = false, room = null, invite = null,
+        s = s.copy(binding = null, reception = Reception.Idle, stopping = false, paused = false, resuming = false, pendingRoom = null, room = null, invite = null,
             playback = null, lyrics = emptyList(), bubbles = emptyList())
         running = null
     }

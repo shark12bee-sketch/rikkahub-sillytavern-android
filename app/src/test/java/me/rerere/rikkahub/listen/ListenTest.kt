@@ -326,4 +326,102 @@ class ListenTest {
         assertEquals("# 总结\n- 正文",cleanSummary("<think>hidden</think>\n```markdown\n# 总结\n- 正文\n```"))
         assertEquals("",cleanSummary("<thinking>hidden"))
     }
+
+    private val binding = Binding("chat","role","1","2")
+    private val pairRoom = Room("room","channel",listOf(Member("1","me"),Member("2","you")))
+    private fun visit() = Visit("chat","role",listOf("root"),"room","1","2",100)
+    private fun line(n: Int) = RoomLine(false,"bubble$n",100L+n,"song",0L,"$n","room","2","1")
+
+    @Test fun pausedVisitSurvivesRebuildAndRejectsStaleEvents() {
+        val t = Timeline(visit())
+        t.greeted()
+        assertTrue(t.append(line(1)))
+        t.pause(102)
+        assertTrue(t.append(line(3)))
+        assertFalse(t.value.mayRespond(103))
+        val after = Timeline(Json.decodeFromString(Visit.serializer(), Json.encodeToString(Visit.serializer(), t.value)))
+        assertFalse(after.resume(binding,pairRoom.copy(id="other"),104))
+        assertFalse(after.resume(binding.copy(uid="a"),pairRoom,104))
+        assertFalse(after.resume(binding,pairRoom.copy(members=emptyList()),104))
+        assertNull(after.value.ended)
+        assertTrue(after.resume(binding,pairRoom,105))
+        assertFalse(after.resume(binding,pairRoom,106))
+        assertTrue(after.value.greeted)
+        assertEquals(t.value.id,after.value.id)
+        assertFalse(after.value.mayRespond(104))
+        assertTrue(after.value.mayRespond(106))
+        assertFalse(after.append(line(3)))
+        val changed = ListenPlan(system="new",ai=true)
+        assertEquals(listOf(line(1),line(3)),changed.recentBubbles(after.value.lines))
+    }
+
+    @Test fun peerEndWhilePausedFreezesOnce() {
+        val t = Timeline(visit())
+        t.pause(200)
+        assertNull(t.value.ended)
+        val closed = t.finish("房间已结束",5,250)!!
+        assertFalse(closed.paused)
+        assertFalse(closed.mayRespond(251))
+        assertFalse(t.append(line(2)))
+        assertNull(t.finish("重复通知",6,251))
+        assertFalse(t.resume(binding,pairRoom,300))
+    }
+
+    @Test fun migrationKeepsOptOutAndOldTokenPrecedence() {
+        val disabled = ListenPlan(historyCount=0,historyTokens=0).migrateRanges()
+        assertFalse(disabled.includeBubbles)
+        val old = ListenPlan(historyCount=2,historyTokens=300,rpMode="Token 预算",rpTokens=50).migrateRanges()
+        assertTrue(old.includeBubbles)
+        assertEquals(0,old.historyCount)
+        assertEquals(0,old.rpRounds)
+        assertEquals(50,old.rpTokens)
+        assertEquals(0,ListenPlan(rpMode="最近轮次",rpTokens=1500).migrateRanges().rpTokens)
+    }
+
+    @Test fun zeroHistoryMeansAllInVisitAndBothLimitsApply() {
+        val lines = (1..400).map(::line)
+        val p = ListenPlan()
+        assertEquals(lines,p.recentBubbles(lines))
+        assertTrue(p.copy(includeBubbles=false).recentBubbles(lines).isEmpty())
+        assertEquals(lines.takeLast(2),p.copy(historyCount=2,historyTokens=100).recentBubbles(lines))
+        assertTrue(p.copy(historyCount=2,historyTokens=1).recentBubbles(lines).isEmpty())
+        assertEquals(lines.size,lines.withinBudget(0){ 1 }.size)
+        assertFalse(visit().copy(lines=lines).material().isBlank())
+        assertTrue(visit().copy(lines=lines).material().contains("bubble400"))
+    }
+
+    @Test fun previewAndActualUseSameRangesAndWindow() {
+        val model = Model(modelId="fixture")
+        val a = Assistant(name="a")
+        val settings = Settings(chatModelId=model.id, providers=listOf(ProviderSetting.OpenAI(models=listOf(model))),
+            assistantId=a.id, assistants=listOf(a))
+        val c = Conversation(assistantId=a.id, messageNodes=(1..30).map {
+            MessageNode(messages=listOf(UIMessage.user("turn-$it!")))
+        })
+        val p = ListenPlan(rpMode="携带",rpRounds=0,rpTokens=0,summaryRounds=0,summaryTokens=0)
+        val record = ListenRecord(p,history=(1..80).map(::line))
+        val join = Moment(Trigger.Join,null,emptyList())
+        val actual = assembleRoom(settings,c,record,join)
+        assertTrue(actual.preview().contains("turn-1!"))
+        assertTrue(actual.messages.any { it.plain()=="bubble1" })
+        assertTrue(assembleRoom(settings,c,record,null).preview().contains("turn-1!"))
+        val disabled = record.copy(plan=p.copy(rpMode="不携带",summaryRange="不携带",includeBubbles=false))
+        assertFalse(assembleRoom(settings,c,disabled,join).preview().contains("bubble1"))
+        assertFalse(assembleRoom(settings,c,disabled,null).preview().contains("turn-1!"))
+        assertFalse(assembleRoom(settings,c,record.freshRoom(),join).preview().contains("bubble1"))
+        val old = UIMessage.user("old".repeat(500))
+        val fixed = UIMessage.system("keep")
+        val req = RoomRequest(model.copy(contextWindowTokens=128),listOf(old,fixed),32).fitWindow(setOf(old.id))
+        assertEquals(listOf(fixed),req.messages)
+        assertEquals(1,req.trimmed)
+    }
+
+    @Test fun exitExperienceIsBranchBoundAndInjectedOnce() {
+        val v = visit().copy(memory="memory",enabled=true,ended=111)
+        val key = ListenKey("chat","role")
+        assertEquals(1,Regex("memory").findAll(listOf(v,v).experience(key,v.path)).count())
+        assertTrue(listOf(v).experience(key,emptyList()).isEmpty())
+        assertTrue(listOf(v).experience(key.copy(chat="other"),v.path).isEmpty())
+        assertTrue(listOf(v.copy(enabled=false)).experience(key,v.path).isEmpty())
+    }
 }

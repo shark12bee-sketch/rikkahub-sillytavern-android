@@ -66,6 +66,7 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
     LaunchedEffect(key, owner) { if (owner == null) session.brain.open(key) }
     var panel by remember(conversation, assistant) { mutableStateOf(Panel.Home) }
     var more by remember { mutableStateOf(false) }
+    var endLocal by remember(owner) { mutableStateOf(false) }
     var confirm by remember(owner, target?.id, target?.chat) { mutableStateOf(false) }
     var denied by remember { mutableStateOf(false) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -82,7 +83,7 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
     }
     Dialog(onDismissRequest = back, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
         val colors = MaterialTheme.colorScheme
-        val reviewing = owner == null && (panel == Panel.Home || panel == Panel.Context)
+        val reviewing = (owner == null && panel == Panel.Home) || panel == Panel.Context
         val background = if (reviewing) lerp(colors.surface, Color(0xff499de6),
             if (colors.surface.luminance() > .5f) .09f else .05f) else colors.surface
         Scaffold(
@@ -95,8 +96,8 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                     navigationIcon = { IconButton(onClick = back) { Icon(if (panel == Panel.Context) HugeIcons.Cancel01 else HugeIcons.ArrowLeft01, "返回") } },
                     actions = {
                         if (mine && panel == Panel.Home) {
-                            if (owner == null && review?.key == key) {
-                                TextButton({ panel = Panel.Context }, enabled = review?.busy != true,
+                            if ((owner == null || state.paused) && review?.key == key) {
+                                TextButton({ panel = Panel.Context }, enabled = review?.busy != true && !state.resuming,
                                     colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface)) {
                                     Icon(HugeIcons.Settings02, null, Modifier.size(21.dp))
                                     Spacer(Modifier.width(6.dp))
@@ -116,7 +117,9 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                                     }
                                     if (target?.canChat == true) DropdownMenuItem({ Text("重新连接聊天室") },
                                         { more = false; session.reconnect() })
-                                    if (owner != null) DropdownMenuItem({ Text("停止监听") }, { more = false; session.stop() })
+                                    if (target != null || state.pendingRoom != null)
+                                        DropdownMenuItem({ Text("结束本次一起听") }, { more = false; endLocal = true })
+                                    else if (owner != null) DropdownMenuItem({ Text("取消监听邀请") }, { more = false; session.stop() })
                                     if (target != null) DropdownMenuItem({ Text("退出房间") }, { more = false; confirm = true })
                                 }
                             }
@@ -130,7 +133,16 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                     !mine -> Text("另一个对话正在一起听，请回到原对话操作。")
                     panel == Panel.Logs -> Diagnostics(state, session)
                     panel == Panel.Settings -> AccountSettings(state, session)
+                    panel == Panel.Context && state.paused && review?.key == key ->
+                        Preparation(session, requireNotNull(review), state, true, back = back, cancel = back, start = {})
                     target != null && owner != null -> RoomView(state, target, owner, session)
+                    state.pendingRoom != null -> {
+                        Text("原房间待验证", style = MaterialTheme.typography.titleMedium)
+                        Text(state.status)
+                        Button(session::resume, enabled = !state.resuming && !state.stopping) {
+                            Text(if (state.resuming) "正在验证…" else "恢复监听")
+                        }
+                    }
                     owner == null && (state.account != null || panel == Panel.Context || review?.pending == true) -> {
                         val r = review
                         if (r == null || r.key != key) {
@@ -149,9 +161,15 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                 }
             }
         }
+        if (mine && endLocal && owner != null) {
+            AlertDialog(onDismissRequest = { endLocal = false }, title = { Text("结束本次一起听？") },
+                text = { Text("将在华灯归档，并按设置处理离房总结。不会关闭网易云房间。") },
+                confirmButton = { TextButton({ endLocal = false; session.stop() }) { Text("确认结束") } },
+                dismissButton = { TextButton({ endLocal = false }) { Text("取消") } })
+        }
         if (mine && confirm && owner != null && target != null) {
             AlertDialog(onDismissRequest = { confirm = false }, title = { Text("退出房间？") },
-                text = { Text("可能结束双方的一起听。只想关闭华灯监听时，请选择「停止监听」。") },
+                text = { Text("可能结束双方的一起听。仅在华灯结束请选择「结束本次一起听」。") },
                 confirmButton = { TextButton(onClick = { confirm = false; session.leave(owner, target) }) { Text("确认退出") } },
                 dismissButton = { TextButton(onClick = { confirm = false }) { Text("取消") } })
         }
@@ -203,7 +221,7 @@ private fun AccountSettings(s: ListenState, session: ListenSession) {
             Login(s, session)
             if (s.account != null || s.accountStatus != "未登录")
                 TextButton(onClick = session::logout, enabled = !s.busy) { Text("退出本机登录") }
-        } else Text("监听期间已绑定当前账号。停止监听后可更换账号。")
+        } else Text("监听期间已绑定当前账号。结束后可更换账号。")
     }
 }
 
@@ -218,14 +236,14 @@ private fun Lobby(s: ListenState, session: ListenSession, denied: Boolean) {
         if (s.binding != null) {
             Text(s.status, style = MaterialTheme.typography.titleMedium)
             Text("UID ${s.peer} · " + if (s.autoAccept) "自动接受" else "手动确认")
-            if (denied) Text("通知未授权，可在此页停止监听。")
+            if (denied) Text("通知未授权，可在此页取消监听邀请。")
             s.invite?.let { invite ->
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = { session.respond(invite, true) }) { Text("接受邀请") }
                     TextButton(onClick = { session.respond(invite, false) }) { Text("忽略") }
                 }
             }
-            FilledTonalButton(session::stop, Modifier.fillMaxWidth(), enabled = !s.stopping) { Text("停止监听") }
+            FilledTonalButton(session::stop, Modifier.fillMaxWidth(), enabled = !s.stopping) { Text("取消监听邀请") }
         }
     }
 }
@@ -262,7 +280,6 @@ private fun Song(p: Playback?) {
 
 @Composable
 private fun ColumnScope.RoomView(s: ListenState, room: Room, owner: Binding, session: ListenSession) {
-    var draft by remember(owner, room.id) { mutableStateOf("") }
     val list = rememberLazyListState()
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     if (!keyboard) {
@@ -334,12 +351,15 @@ private fun ColumnScope.RoomView(s: ListenState, room: Room, owner: Binding, ses
             }
         }
     }
-    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedTextField(draft, { if (it.length <= ListenConfig.maxText) draft = it }, Modifier.weight(1f),
-            placeholder = { Text("发送房间气泡") }, maxLines = 3, shape = MaterialTheme.shapes.extraLarge)
-        Button(enabled = room.canChat && !s.stopping && draft.isNotBlank() && s.bubbles.none { it.delivery == Delivery.Pending },
-            onClick = { if (session.send(draft, owner, room)) draft = "" }) { Text("发送") }
+    if (s.paused) Text(s.status, style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant)
+    FilledTonalButton({ if (s.paused) session.resume() else session.pause() },
+        Modifier.fillMaxWidth().padding(vertical = 8.dp), enabled = !s.stopping && !s.resuming) {
+        Text(when {
+            s.resuming -> "正在验证原房间…"
+            s.paused -> "恢复监听"
+            else -> "暂停监听"
+        })
     }
 }
 

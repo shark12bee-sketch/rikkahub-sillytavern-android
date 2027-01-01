@@ -10,9 +10,9 @@ import me.rerere.rikkahub.data.model.getAssistantOf
 
 internal class RoomInteraction(
     private val brain: ListenBrain, private val session: ListenSession, parent: CoroutineScope,
-    private val owner: Binding, private val room: Room, private var record: ListenRecord,
+    private val owner: Binding, private val room: Room, private val record: ListenRecord,
     private val log: (String) -> Unit, private val current: () -> Conversation,
-    private val valid: () -> Boolean, private val save: (ListenRecord) -> Unit,
+    private val valid: () -> Boolean, private val lines: () -> List<RoomLine>,
 ) {
     private val scope = CoroutineScope(parent.coroutineContext + SupervisorJob(parent.coroutineContext[Job]))
     private val p = record.plan
@@ -30,7 +30,7 @@ internal class RoomInteraction(
     private var hasText = false
     private val state get() = session.state.value
 
-    private fun alive() = scope.isActive && state.binding === owner && !state.stopping &&
+    private fun alive() = scope.isActive && state.binding === owner && !state.stopping && !state.paused &&
         state.room?.let { it.id == room.id && it.valid(owner.uid, owner.peer) } == true && valid()
 
     private fun snapshot(trigger: Trigger): Moment {
@@ -39,9 +39,13 @@ internal class RoomInteraction(
             state.lyrics, version = version)
     }
 
-    fun start() {
+    fun start(resumed: Boolean) {
+        version = if (resumed) 1 else 0
+        lines().lastOrNull { it.own }?.let {
+            lastSpoke = SystemClock.elapsedRealtime() - (System.currentTimeMillis() - it.time).coerceAtLeast(0)
+        }
         if (!p.ai) return
-        if (p.greet) scope.launch {
+        if (!resumed && p.greet) scope.launch {
             delay(1800)
             if (pending.isEmpty() && worker?.isActive != true) offer(snapshot(Trigger.Join))
         }
@@ -61,19 +65,11 @@ internal class RoomInteraction(
 
     fun stop() { scope.cancel() }
 
-    fun accept(signal: ListenSignal, msg: Bubble?) {
-        if (msg == null && signal != ListenSignal.TrackChanged) return
+    fun accept(signal: ListenSignal, line: RoomLine?) {
         if (!alive()) return
-        if (msg != null) {
-            val own = msg.sender == owner.uid
-            if (!own && msg.sender != owner.peer) return
+        if (line != null) {
             val snap = snapshot(Trigger.Reply)
-            val line = RoomLine(own, msg.text, msg.time, snap.playback?.song.orEmpty(), snap.playback?.progress,
-                if (msg.fallbackId) "${msg.time}:${msg.text}" else msg.id, room.id, owner.peer, owner.uid)
-            if (record.history.any { it.id == line.id && it.room == line.room && it.own == own }) return
-            record = record.copy(history = (record.history + line).sortedBy { it.time })
-            save(record)
-            if (own) { lastSpoke = SystemClock.elapsedRealtime(); return }
+            if (line.own) { lastSpoke = SystemClock.elapsedRealtime(); return }
             if (!p.ai || signal != ListenSignal.UserMessageReceived) return
             proactive = null
             if (kind != Trigger.Reply) generating?.cancel()
@@ -134,7 +130,7 @@ internal class RoomInteraction(
 
     private suspend fun generate(moment: Moment) {
         val c = current()
-        val request = brain.request(c, record, moment)
+        val request = brain.request(c, record.copy(history = lines()), moment)
         if (!alive()) return
         val raw = brain.complete(c, request, true, moment.kind != Trigger.Reply, valid = {
             alive() && (moment.kind != Trigger.Song || moment.version == version)

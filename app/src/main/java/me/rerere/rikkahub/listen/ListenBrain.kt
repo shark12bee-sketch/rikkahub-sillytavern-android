@@ -64,7 +64,10 @@ internal class ListenBrain(
             catch (_: Exception) { log("一起听本地记录保存失败") }
         }
     }
-    private val ready = scope.async { storage { recover(); visits.value = all() } }
+    private val ready = scope.async {
+        try { visits.value = storage { recover() } }
+        catch (e: Exception) { ensureActive(); log("一起听记录读取异常，请检查本地存储") }
+    }
     suspend fun experience(key: ListenKey, path: List<String>, once: String? = null): String {
         ready.await()
         return visits.value.experience(key,path,once)
@@ -93,7 +96,8 @@ internal class ListenBrain(
                 }
                 val done = v.copy(memory = summary, enabled = if (v.memory.isEmpty()) exit.inject else v.enabled, state = "已总结")
                 updateVisit(done)
-                if (automatic && exit.mode == "自动总结并回复" && !v.replied &&
+                if (automatic && exit.mode == "自动总结并回复" && !v.replied && timeline == null &&
+                    session.state.value.binding == null &&
                     chat.resumeListeningStory(c.id,key.role,v.path,v.id,exit.trigger)) {
                     updateVisit(done.copy(replied = true, state = "已请求剧情回复"))
                 }
@@ -195,7 +199,7 @@ internal class ListenBrain(
         return true
     }
     fun consume(key: ListenKey): Boolean {
-        if (approved != key) return false
+        if (approved != key || visits.value.any { it.ended == null && it.chat == key.chat && it.role == key.role }) return false
         approved = null
         return cache[key]?.let { matches(key, it) } == true
     }
@@ -315,6 +319,7 @@ internal class ListenBrain(
             val params = TextGenerationParams(model = m, maxTokens = request.maxTokens,
                 customHeaders = m.customHeaders, customBody = m.customBodies)
             guard(valid(), "对话或房间已变化，请求已取消")
+            if (request.trimmed > 0) log("模型上下文不足，已省略最早的 ${request.trimmed} 条历史")
             if (count) {
                 lastRequest.value = request
                 usage.value = usage.value.copy(requests = usage.value.requests + 1)
@@ -345,16 +350,58 @@ internal class ListenBrain(
         if (timeline != null) return
         val t = Timeline(Visit(key.chat, key.role, record.path, room.id, b.uid, b.peer, System.currentTimeMillis()))
         timeline = t
+        t.greeted() // consume the one-time join opportunity even when greetings are off
         checkpoint(t)
+        interact(b, room, t, record, false)
+    }
+
+    private fun interact(b: Binding, room: Room, t: Timeline, record: ListenRecord, resumed: Boolean) {
+        val key = ListenKey(b.conversation,b.assistant)
+        val epoch = t.value.liveSince
         active = RoomInteraction(this, session, scope, b, room, record.freshRoom(), log,
-            current = { conversation(key) }, valid = { timeline === t && matches(key, record) },
-            save = { updated ->
-                if (timeline === t) {
-                    t.messages(updated.history)
-                    checkpoint(t)
-                }
-            })
-        active?.start()
+            current = { conversation(key) }, valid = {
+                timeline === t && !t.value.paused && t.value.liveSince == epoch && matches(key, record)
+            }, lines = { t.value.lines })
+        active?.start(resumed)
+    }
+
+    fun pause() {
+        val t = timeline ?: return
+        t.pause(System.currentTimeMillis())
+        active?.stop()
+        active = null
+        checkpoint(t)
+    }
+
+    fun resume(b: Binding, room: Room): Boolean {
+        val t = timeline ?: return false
+        val key = ListenKey(b.conversation,b.assistant)
+        val record = cache[key] ?: return false
+        if (!matches(key,record) || !conversation(key).branch().extendsPath(t.value.path) ||
+            !t.resume(b,room,System.currentTimeMillis())) return false
+        checkpoint(t)
+        interact(b,room,t,record,true)
+        return true
+    }
+
+    // A service or process loss leaves a resumable visit, never a departure.
+    fun interrupt() {
+        pause()
+        timeline?.let { updateVisit(it.value.copy(state = "待恢复")) }
+        timeline = null
+        lastRequest.value = null
+    }
+
+    fun attach(v: Visit): Boolean {
+        val key = ListenKey(v.chat,v.role)
+        if (timeline != null || v.ended != null || !v.paused || state.value?.key != key ||
+            !v.belongs(key,conversation(key).branch()) || visits.value.none { it == v }) return false
+        timeline = Timeline(v)
+        visits.value = visits.value.filterNot { it.id == v.id }
+        return true
+    }
+    fun endPending(v: Visit) {
+        if (attach(v)) end("主动结束本次一起听")
     }
     private fun checkpoint(t: Timeline) {
         val snapshot = t.value
@@ -371,7 +418,7 @@ internal class ListenBrain(
     }
     private var lastCheckpoint = 0L
     fun accepts(b: Binding, time: Long) = timeline?.value?.accepts(b, time) == true
-    fun end(reason: String = "停止监听") {
+    fun end(reason: String) {
         val t = timeline
         timeline = null
         active?.stop()
@@ -388,5 +435,20 @@ internal class ListenBrain(
             summarizeVisit(frozen, plan, true)
         }
     }
-    fun accept(signal: ListenSignal, message: Bubble? = null) { active?.accept(signal, message) }
+    fun accept(signal: ListenSignal, message: Bubble? = null) {
+        val t = timeline ?: return
+        if (message == null) {
+            if (!t.value.paused) active?.accept(signal,null)
+            return
+        }
+        val v = t.value
+        if (message.sender != v.uid && message.sender != v.peer) return
+        val play = session.state.value.playback
+        val line = RoomLine(message.sender == v.uid, message.text, message.time, play?.song.orEmpty(),
+            play?.position(SystemClock.elapsedRealtime()),
+            if (message.fallbackId) "${message.time}:${message.text}" else message.id, v.room,v.peer,v.uid)
+        if (!t.append(line)) return
+        checkpoint(t)
+        if (v.mayRespond(message.time)) active?.accept(signal,line)
+    }
 }

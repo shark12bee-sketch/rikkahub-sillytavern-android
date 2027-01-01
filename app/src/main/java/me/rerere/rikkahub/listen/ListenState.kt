@@ -29,11 +29,13 @@ internal data class ListenState(
     val reception: Reception = Reception.Idle,
     val autoAccept: Boolean = false,
     val stopping: Boolean = false,
+    val paused: Boolean = false, val resuming: Boolean = false,
+    val pendingRoom: String? = null,
     val bubbles: List<Bubble> = emptyList(),
     val logs: List<String> = emptyList(),
 ) {
     fun autoAllows(invite: Invite, now: Long): Boolean =
-        autoAccept && !stopping && binding != null && binding.peer == peer && room == null && invite.allowed(binding, now)
+        autoAccept && !stopping && binding != null && binding.peer == peer && pendingRoom == null && room == null && invite.allowed(binding, now)
 
     val connected get() = reception == Reception.Live
 }

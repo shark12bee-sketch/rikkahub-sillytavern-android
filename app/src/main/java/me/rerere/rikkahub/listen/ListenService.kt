@@ -18,8 +18,12 @@ class ListenService : Service(), KoinComponent {
     private val notificationId = 18352
 
     private fun notification(status: String): Notification {
+        val state = session.state.value
+        val inRoom = state.room != null || state.pendingRoom != null
+        val action = if (!inRoom) "STOP" else if (state.paused) "RESUME" else "PAUSE"
+        val label = if (!inRoom) "取消监听邀请" else if (state.paused) "恢复监听" else "暂停监听"
         val stop = PendingIntent.getService(this, 0,
-            Intent(this, ListenService::class.java).setAction("listen.STOP"),
+            Intent(this, ListenService::class.java).setAction("listen.$action"),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         return Notification.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_stat_rikkahub)
@@ -27,7 +31,7 @@ class ListenService : Service(), KoinComponent {
             .setContentText(status)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .addAction(Notification.Action.Builder(null, "停止监听", stop).build())
+            .addAction(Notification.Action.Builder(null, label, stop).build())
             .apply {
                 packageManager.getLaunchIntentForPackage(packageName)?.let {
                     setContentIntent(PendingIntent.getActivity(this@ListenService, 0, it, PendingIntent.FLAG_IMMUTABLE))
@@ -57,10 +61,13 @@ class ListenService : Service(), KoinComponent {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "listen.STOP") {
-            session.stop()
-            stopSelf()
-        } else session.runIn(scope) { stopSelf(startId) }
+        when (intent?.action) {
+            "listen.STOP" -> if (session.state.value.let { it.room == null && it.pendingRoom == null }) session.stop()
+            "listen.PAUSE" -> session.pause()
+            "listen.RESUME" -> session.resume()
+            else -> session.runIn(scope) { stopSelf() }
+        }
+        if (session.state.value.binding == null) stopSelf(startId)
         return START_NOT_STICKY
     }
 

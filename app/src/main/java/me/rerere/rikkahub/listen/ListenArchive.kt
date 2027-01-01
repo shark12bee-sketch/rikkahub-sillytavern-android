@@ -3,7 +3,7 @@ package me.rerere.rikkahub.listen
 import java.io.File
 import java.util.UUID
 import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.*
 import android.util.AtomicFile
 
 @Serializable
@@ -29,9 +29,12 @@ internal data class Visit(
     val tracks: List<TrackVisit> = emptyList(), val lines: List<RoomLine> = emptyList(),
     val ended: Long? = null, val reason: String = "", val memory: String = "", val enabled: Boolean = false,
     val state: String = "进行中", val replied: Boolean = false,
+    val paused: Boolean = false, val liveSince: Long = started, val greeted: Boolean = false,
+    val actions: List<String> = emptyList(),
 ) {
     fun belongs(key: ListenKey, branch: List<String>) =
         chat == key.chat && role == key.role && branch.extendsPath(path)
+    fun mayRespond(at: Long) = ended == null && !paused && at >= liveSince
     fun accepts(binding: Binding, time: Long) = ended == null && time >= started &&
         binding.conversation == chat && binding.assistant == role && binding.uid == uid && binding.peer == peer
 }
@@ -42,6 +45,30 @@ internal class Timeline(initial: Visit) {
         private set
     private var last: Playback? = null
     private var tick = 0L
+
+    fun pause(wall: Long) {
+        if (value.ended != null || value.paused) return
+        value = value.copy(paused = true, updated = wall, state = "暂停监听", actions = value.actions + "$wall 暂停监听")
+    }
+
+    fun resume(b: Binding, room: Room, wall: Long): Boolean {
+        if (!value.paused || !value.accepts(b, wall) || !room.valid(b.uid,b.peer) || value.room != room.id) return false
+        value = value.copy(paused = false, updated = wall, state = "进行中", liveSince = wall,
+            actions = value.actions + "$wall 恢复监听")
+        return true
+    }
+
+    fun greeted() { value = value.copy(greeted = true) }
+
+    fun append(line: RoomLine): Boolean {
+        if (value.ended != null || line.time < value.started || line.room != value.room ||
+            line.peer != value.peer || line.uid != value.uid ||
+            value.lines.any { it.own == line.own && it.id == line.id }) return false
+        val lines = value.lines + line
+        value = value.copy(lines = if (value.lines.isEmpty() || value.lines.last().time <= line.time) lines
+            else lines.sortedBy { it.time }, updated = maxOf(value.updated,line.time))
+        return true
+    }
 
     fun sample(next: Playback?, now: Long, wall: Long) {
         if (value.ended != null) return
@@ -55,7 +82,7 @@ internal class Timeline(initial: Visit) {
             tracks[tracks.lastIndex] = track.copy(played = track.played + played)
         }
         if (next != null && next.song.isNotBlank()) {
-            if (next.song != old?.song) tracks.add(TrackVisit(next.song, wall, next.name, next.artist))
+            if (next.song != (old?.song ?: tracks.lastOrNull()?.song)) tracks.add(TrackVisit(next.song, wall, next.name, next.artist))
             val t = tracks.last()
             val action = when {
                 old?.song != next.song -> "同步 ${next.status}"
@@ -79,14 +106,14 @@ internal class Timeline(initial: Visit) {
     fun finish(reason: String, now: Long, wall: Long): Visit? {
         if (value.ended != null) return null
         sample(null, now, wall)
-        value = value.copy(reason = reason, ended = wall, state = "已归档")
+        value = value.copy(reason = reason, paused = false, ended = wall, state = "已归档")
         return value
     }
 }
 
 internal fun migratedPlan(old: Map<String, ListenPlan>, tool: ToolPreference): RolePlan {
-    val distinct = old.entries.filter { it.value != ListenPlan() }.distinctBy { it.value }
-    return RolePlan(distinct.firstOrNull()?.value ?: ListenPlan(), tool,
+    val distinct = old.entries.filter { it.value != ListenPlan() && it.value != ListenPlan(historyCount = 16) }.distinctBy { it.value }
+    return RolePlan(distinct.firstOrNull()?.value ?: old.values.firstOrNull() ?: ListenPlan(), tool,
         alternatives = if (distinct.size > 1) distinct.associate { it.toPair() } else emptyMap())
 }
 
@@ -110,17 +137,32 @@ internal class ListenArchive(private val root: File) {
         try { out.write(bytes); target.finishWrite(out) }
         catch (e: Exception) { target.failWrite(out); throw e }
     }
+    private fun legacyPlan(file: File): ListenPlan? {
+        val raw = read<JsonObject>(file)?.get("plan")?.jsonObject ?: return null
+        return decodePlan(raw)
+    }
+    private fun decodePlan(raw: JsonObject): ListenPlan {
+        val plan = codec.decodeFromJsonElement(ListenPlan.serializer(), raw)
+        return if ("includeBubbles" in raw) plan else plan.migrateRanges()
+    }
     private fun legacy(key: ListenKey) = File(root, "listen-${key.chat}-${key.role}.json")
     fun profile(role: String): RolePlan {
         val dest = local("role-$role")
-        read<RolePlan>(dest)?.let { return it }
+        read<JsonObject>(dest)?.let { raw ->
+            val saved = codec.decodeFromJsonElement(RolePlan.serializer(), raw)
+            if ("includeBubbles" in raw.getValue("plan").jsonObject) return saved
+            val migrated = saved.copy(plan = saved.plan.migrateRanges(),
+                alternatives = saved.alternatives.mapValues { it.value.migrateRanges() })
+            put(dest, migrated)
+            return migrated
+        }
         val tool = read<ToolPreference>(File(root, "listen-$role.json")) ?: ToolPreference()
         val old = linkedMapOf<String, ListenPlan>()
         root.listFiles().orEmpty().filter { it.name.startsWith("listen-") && it.name.endsWith("-$role.json") }
             .sortedBy { it.name }.forEach { f ->
                 val chat = f.name.removePrefix("listen-").removeSuffix("-$role.json")
                 if (runCatching { UUID.fromString(chat) }.isSuccess)
-                    read<ListenRecord>(f)?.let { old[chat] = it.plan }
+                    legacyPlan(f)?.let { old[chat] = it }
             }
         return migratedPlan(old, tool).also { put(dest, it) }
     }
@@ -150,10 +192,12 @@ internal class ListenArchive(private val root: File) {
     fun visit(id: String) = read<Visit>(local("visit-$id"))
     fun all() = folder.listFiles().orEmpty().filter { it.name.startsWith("visit-") && it.extension == "json" }
         .mapNotNull { read<Visit>(it) }
-    fun recover() {
-        all().filter { it.ended == null }.forEach {
-            saveVisit(it.copy(ended = it.updated, reason = "应用中断", state = "已归档"))
-        }
+    fun recover(): List<Visit> = all().map { v ->
+        when {
+            v.ended == null -> v.copy(paused = true, state = "待恢复")
+            v.state == "总结中" -> v.copy(state = "总结中断，可重试")
+            else -> v
+        }.also { if (it != v) saveVisit(it) }
     }
 }
 
