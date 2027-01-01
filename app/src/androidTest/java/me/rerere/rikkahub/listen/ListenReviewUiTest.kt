@@ -83,4 +83,41 @@ class ListenReviewUiTest {
         ui.onNodeWithText("模型与系统提示词").performClick()
         ui.onNodeWithText("允许 AI 自动回复主账号气泡").assertDoesNotExist()
     }
+
+    @Test fun previousProfileAndPausedArchiveRoundTrip() {
+        val role = java.util.UUID.randomUUID().toString()
+        val key = ListenKey(java.util.UUID.randomUUID().toString(),role)
+        val root = File(context.cacheDir, "listen-test-$role").apply { mkdirs() }
+        try {
+            val legacy = File(root,"listen-${key.chat}-$role.json")
+            val old = """{"plan":{"system":"original","historyCount":0,"historyTokens":0,"rpTokens":1500,"rpMode":"最近轮次"},"summary":"private","path":["a"],"summaryPath":["a"]}"""
+            legacy.writeText(old)
+            val store = ListenArchive(root)
+            val profile = store.profile(role)
+            assertEquals("original",profile.plan.system)
+            assertEquals(false,profile.plan.includeBubbles)
+            assertEquals(0,profile.plan.rpTokens)
+            assertEquals("private",store.load(key,listOf("a"),profile.plan).summary)
+            assertEquals("",store.load(key.copy(chat=java.util.UUID.randomUUID().toString()),listOf("a"),profile.plan).summary)
+            assertEquals("",store.load(key,listOf("b"),profile.plan).summary)
+            val v = Visit(key.chat,role,listOf("a"),"r","1","2",1,paused=true,greeted=true,
+                lines=listOf(RoomLine(false,"hello",2,"song",1,"m","r","2","1")))
+            store.saveVisit(v)
+            store.saveRole(role,profile.copy(plan=profile.plan.copy(system="edited",includeBubbles=true)))
+            val again = ListenArchive(root)
+            val resumed = again.recover { error("archive") }.single()
+            assertEquals(null,resumed.ended)
+            assertEquals(v.id,resumed.id)
+            assertEquals(v.lines,resumed.lines)
+            assertEquals(true,resumed.paused && resumed.greeted)
+            assertEquals("edited",again.profile(role).plan.system)
+            assertEquals(true,again.profile(role).plan.includeBubbles)
+            assertEquals(ListenPlan(),again.profile(java.util.UUID.randomUUID().toString()).plan)
+            val closed = Timeline(resumed).finish("ended",10,11)!!
+            again.saveVisit(closed)
+            assertEquals(closed.index(),again.recover { error("archive") }.single())
+            assertEquals(closed,again.visit(v.id))
+            assertEquals(old,legacy.readText())
+        } finally { root.deleteRecursively() }
+    }
 }

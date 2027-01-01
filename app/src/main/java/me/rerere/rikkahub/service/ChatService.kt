@@ -1447,15 +1447,16 @@ class ChatService(
             c.assistantId.toString() == role && c.currentMessages.map { it.id.toString() } == path
         }
         if (!valid() || session.getJob()?.isActive == true) return false
-        val job = appScope.launch(start = CoroutineStart.LAZY) {
+        val job = launchGenerationJob(id) {
             try {
                 if (valid()) handleMessageComplete(id, listenOnce = visit, listenTrigger = trigger, expectedPath = path)
             } catch (e: Exception) {
                 if (e !is kotlinx.coroutines.CancellationException) addError(e,id,title = "一起听剧情回复失败")
             }
         }
-        session.setJob(job, cancelPrevious = false)
-        return job.start()
+        if (tryClaimGeneration(id, job)) return true
+        job.cancel()
+        return false
     }
 
     private suspend fun handleMessageComplete(
@@ -1539,6 +1540,14 @@ class ChatService(
             // 自动上下文压缩已全部停用：宁可超出模型上限，也不在用户不知情时改写历史。
             // 只看用户手动压缩留下的检查点，请求窗口从它开始。
 
+            val listenPath = generationMessages.map { it.id.toString() }
+            if (expectedPath != null && expectedPath != listenPath) return
+            val listenMemory = KoinJavaComponent.get<me.rerere.rikkahub.listen.ListenSession>(
+                me.rerere.rikkahub.listen.ListenSession::class.java).brain.experience(
+                me.rerere.rikkahub.listen.ListenKey(conversationId.toString(), conversation.assistantId.toString()), listenPath, listenOnce)
+            if (listenOnce != null && listenMemory.isBlank()) return
+            if (expectedPath != null && (session.state.value.currentMessages.map { it.id.toString() } != expectedPath ||
+                    session.state.value.assistantId != conversation.assistantId)) return
             // 如果不在前台，提前启动前台 Service：异步启动 + 失败兜底，绝不让 Service 启动阻塞/中断生成
             if (!isForeground.value && settings.displaySetting.enableNotificationOnMessageGeneration) {
                 appScope.launch {
@@ -1560,12 +1569,6 @@ class ChatService(
                 }
             } else null
 
-            val listenPath = generationMessages.map { it.id.toString() }
-            if (expectedPath != null && expectedPath != listenPath) return
-            val listenMemory = KoinJavaComponent.get<me.rerere.rikkahub.listen.ListenSession>(
-                me.rerere.rikkahub.listen.ListenSession::class.java).brain.experience(
-                me.rerere.rikkahub.listen.ListenKey(conversationId.toString(), conversation.assistantId.toString()), listenPath, listenOnce)
-            if (listenOnce != null && listenMemory.isBlank()) return
             generationLoop.generateText(
                 conversationId = conversationId,
                 settings = settings,
@@ -1573,7 +1576,9 @@ class ChatService(
                 generationType = generationType,
                 processingStatus = session.processingStatus,
                 messages = generationMessages,
-                listenMemory = listOf(listenMemory, listenTrigger).filter { it.isNotBlank() }.joinToString("\n"),
+                listenMemory = listenMemory,
+                listenTrigger = listenTrigger.takeIf { listenOnce != null },
+                headless = listenOnce != null,
                 assistant = assistant,
                 maxSteps = assistant.totalStepsLimit,
                 conversationSystemPrompt = conversation.customSystemPrompt,

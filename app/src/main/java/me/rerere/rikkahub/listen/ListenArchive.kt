@@ -23,6 +23,9 @@ internal data class TrackVisit(
 )
 
 @Serializable
+internal data class VisitStats(val songs: Int, val bubbles: Int, val played: Long)
+
+@Serializable
 internal data class Visit(
     val chat: String, val role: String, val path: List<String>, val room: String, val uid: String, val peer: String,
     val started: Long, val id: String = UUID.randomUUID().toString(), val updated: Long = started,
@@ -31,7 +34,13 @@ internal data class Visit(
     val state: String = "进行中", val replied: Boolean = false,
     val paused: Boolean = false, val liveSince: Long = started, val greeted: Boolean = false,
     val actions: List<String> = emptyList(),
+    val stats: VisitStats? = null,
 ) {
+    fun index(): Visit = if (ended == null || stats != null) this else copy(
+        stats = VisitStats(tracks.size, lines.size, tracks.sumOf { it.played }),
+        tracks = emptyList(), lines = emptyList(), actions = emptyList()
+    )
+
     fun belongs(key: ListenKey, branch: List<String>) =
         chat == key.chat && role == key.role && branch.extendsPath(path)
     fun mayRespond(at: Long) = ended == null && !paused && at >= liveSince
@@ -181,24 +190,43 @@ internal class ListenArchive(private val root: File) {
     }
     fun load(key: ListenKey, path: List<String>, plan: ListenPlan): ListenRecord {
         val story = stories(key).asReversed().firstOrNull { path.extendsPath(it.path) && path.extendsPath(it.summaryPath) }
-        return ListenRecord(plan,story?.text.orEmpty(),path,story?.summaryPath.orEmpty())
+        return ListenRecord(plan,story?.text.orEmpty(),path,story?.summaryPath.orEmpty(), awaitingReview = story?.pending == true)
     }
     fun saveStory(key: ListenKey, record: ListenRecord, pending: Boolean) {
         val item = Story(record.path,record.summary,record.summaryPath,pending)
-        val all = stories(key).filterNot { it.path == item.path } + item
+        val all = stories(key).filterNot { it.path == item.path }.map {
+            if (it.pending && item.path.extendsPath(it.path)) it.copy(pending = false) else it
+        } + item
         put(local("story-${key.chat}-${key.role}"),all)
     }
-    fun saveVisit(v: Visit) = put(local("visit-${v.id}"),v)
-    fun visit(id: String) = read<Visit>(local("visit-$id"))
-    fun all() = folder.listFiles().orEmpty().filter { it.name.startsWith("visit-") && it.extension == "json" }
-        .mapNotNull { read<Visit>(it) }
-    fun recover(): List<Visit> = all().map { v ->
-        when {
-            v.ended == null -> v.copy(paused = true, state = "待恢复")
-            v.state == "总结中" -> v.copy(state = "总结中断，可重试")
-            else -> v
-        }.also { if (it != v) saveVisit(it) }
+    fun saveVisit(v: Visit) {
+        require(v.stats == null) // an index must never overwrite the full transcript
+        val header = local("index-${v.id}")
+        if (v.ended != null) AtomicFile(header).delete()
+        put(local("visit-${v.id}"),v)
+        if (v.ended != null) put(header,v.index())
     }
+    fun visit(id: String) = read<Visit>(local("visit-$id"))
+    fun recover(failed: () -> Unit): List<Visit> = folder.listFiles().orEmpty()
+        .filter { it.name.startsWith("visit-") && it.extension == "json" }
+        .mapNotNull { file ->
+            try {
+                val id = file.nameWithoutExtension.removePrefix("visit-")
+                val header = local("index-$id")
+                val cached = runCatching { read<Visit>(header) }.getOrNull()
+                if (cached != null && cached.id == id && cached.state != "总结中") return@mapNotNull cached
+                val v = visit(id) ?: return@mapNotNull null
+                val restored = when {
+                    v.ended == null -> v.copy(paused = true, state = "待恢复")
+                    v.state == "总结中" -> v.copy(state = "总结中断，可重试")
+                    else -> v
+                }
+                if (restored != v) saveVisit(restored)
+                else if (v.ended != null) put(header,v.index())
+                restored.index()
+            } catch (_: Exception) { failed(); null }
+        }.sortedByDescending { it.started }
+
 }
 
 internal fun ListenRecord.freshRoom() = copy(history = emptyList())

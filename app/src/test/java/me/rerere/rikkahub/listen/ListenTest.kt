@@ -424,4 +424,46 @@ class ListenTest {
         assertTrue(listOf(v).experience(key.copy(chat="other"),v.path).isEmpty())
         assertTrue(listOf(v.copy(enabled=false)).experience(key,v.path).isEmpty())
     }
+
+    @Test fun toolReviewOnlyOpensTheVisibleOriginAndNeverReplays() {
+        val router = ReviewRouter()
+        val key = ListenKey("chat","role")
+        var opened = 0
+        val listener: () -> Unit = { opened++ }
+        assertFalse(router.show(key))
+        router.attach(key,listener)
+        assertFalse(router.show(key.copy(chat="another")))
+        assertFalse(router.show(key.copy(role="another")))
+        assertTrue(router.show(key))
+        router.detach(listener)
+        assertFalse(router.show(key))
+        router.attach(key,listener)
+        assertEquals(1,opened)
+    }
+
+    @Test fun archiveIndexKeepsOnlyMetadataAndReplayUsesAllLines() {
+        val lines = (1..300).map(::line)
+        val v = visit().copy(ended=501,lines=lines,tracks=listOf(TrackVisit("s",101,"song","artist",300)))
+        val index = v.index()
+        assertTrue(index.lines.isEmpty() && index.tracks.isEmpty())
+        assertEquals(VisitStats(1,300,300),index.stats)
+        assertEquals(index,index.index())
+        assertTrue(v.material().contains("bubble1\n"))
+        assertTrue(v.material().contains("bubble300"))
+        assertTrue(v.copy(ended=null).index().lines.isNotEmpty())
+    }
+
+    @Test fun largeVisitSplitKeepsEverySegmentInOrder() = runBlocking {
+        val source = (1..100).joinToString("\n") { "entry-$it-" + "歌".repeat(10) }
+        val parts = mutableListOf<String>()
+        val answer = summarizeParts(source,250) { request ->
+            if (request.startsWith("按时间顺序第")) {
+                parts += request.substringAfter('\n')
+                "经历"
+            } else "完成"
+        }
+        assertEquals("完成",answer)
+        assertTrue(parts.size > 1)
+        assertEquals(source,parts.joinToString(""))
+    }
 }

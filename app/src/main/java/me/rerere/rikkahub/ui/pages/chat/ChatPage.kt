@@ -590,6 +590,10 @@ private fun ChatPageContent(
 
     TTSAutoPlay(vm = vm, setting = setting, conversation = conversation)
 
+    me.rerere.rikkahub.listen.ListeningReviewHost(
+        conversation.id.toString(), conversation.assistantId.toString(),
+        open = { showFilesSheet = false; showListen = true }
+    ) {
     Surface(
         color = setting.displaySetting.chatBackgroundColor?.toComposeColor()
             ?: MaterialTheme.colorScheme.background,
@@ -1909,6 +1913,7 @@ private fun ChatPageContent(
                 onDismiss = { showFilesSheet = false },
             )
         }
+    }
     }
 }
 

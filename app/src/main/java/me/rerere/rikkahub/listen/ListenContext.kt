@@ -31,8 +31,15 @@ private fun List<UIMessage>.rounds(n: Int): List<UIMessage> {
 
 private val fences = Regex("(?s)\u0060\u0060\u0060.*?(?:\u0060\u0060\u0060|$)")
 private val reasoning = Regex("""(?is)<(think|thinking|analysis)>.*?(?:</\1>|$)""")
-internal fun cleanSummary(text: String) = text.replace(reasoning, "")
+internal fun cleanSummary(text: String, thoughts: CustomThoughtSettings? = null): String {
+    var visible = text
+    if (thoughts != null) while (true) {
+        val match = me.rerere.rikkahub.data.ai.findCustomThought(visible,thoughts) ?: break
+        visible = match.removeFrom(visible)
+    }
+    return visible.replace(reasoning, "")
     .replace(Regex("""(?m)^\s*```[^\n]*$"""), "").trim()
+}
 
 internal fun cleanStory(text: String) = text.replace(reasoning, "").replace(fences, "").trim()
 

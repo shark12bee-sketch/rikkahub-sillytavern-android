@@ -14,6 +14,7 @@ import me.rerere.ai.provider.ProviderManager
 import me.rerere.ai.provider.TextGenerationParams
 import me.rerere.ai.ui.*
 import me.rerere.rikkahub.data.datastore.SettingsStore
+import me.rerere.rikkahub.data.ai.transformers.estimateTokens
 import me.rerere.rikkahub.data.datastore.findProvider
 import me.rerere.rikkahub.data.model.*
 import me.rerere.rikkahub.data.repository.memoryId
@@ -47,6 +48,7 @@ internal class ListenBrain(
     private val cache = linkedMapOf<ListenKey, ListenRecord>()
     private val state = MutableStateFlow<Review?>(null)
     val review = state.asStateFlow()
+    val router = ReviewRouter()
     private val usage = MutableStateFlow(RoomStats())
     val stats = usage.asStateFlow()
     val lastRequest = MutableStateFlow<RoomRequest?>(null)
@@ -65,19 +67,29 @@ internal class ListenBrain(
         }
     }
     private val ready = scope.async {
-        try { visits.value = storage { recover() } }
+        try {
+            var bad = false
+            visits.value = storage { recover { bad = true } }
+            if (bad) log("部分一起听记录读取失败，原文件已保留")
+        }
         catch (e: Exception) { ensureActive(); log("一起听记录读取异常，请检查本地存储") }
     }
     suspend fun experience(key: ListenKey, path: List<String>, once: String? = null): String {
         ready.await()
-        return visits.value.experience(key,path,once)
+        val snapshot = visits.value
+        if (once != null && snapshot.none { it.id == once && it.belongs(key,path) && it.memory.isNotBlank() }) return ""
+        return snapshot.experience(key,path,once)
+    }
+    suspend fun details(v: Visit): Visit? = storage { visit(v.id) }?.takeIf {
+        it.role == v.role && it.chat == v.chat && it.id == v.id && it.path == v.path
     }
     fun updateVisit(v: Visit) {
-        visits.value = listOf(v) + visits.value.filterNot { it.id == v.id }
+        require(v.stats == null)
+        visits.value = listOf(v.index()) + visits.value.filterNot { it.id == v.id }
         enqueue { saveVisit(v) }
     }
     fun summarizeVisit(v: Visit, p: ListenPlan, automatic: Boolean = false) {
-        if (v.ended == null || !processing.add(v.id)) return
+        if (v.ended == null || v.stats != null || !processing.add(v.id)) return
         val key = ListenKey(v.chat, v.role)
         val exit = p.exit
         updateVisit(v.copy(state = "总结中"))
@@ -87,18 +99,31 @@ internal class ListenBrain(
                 guard(c.assistantId.toString() == key.role && c.id.toString() == key.chat, "对话不可用")
                 val settings = store.awaitLoaded()
                 val model = p.copy(summaryModel = exit.model).modelFor(settings,c,true)
-                val system = UIMessage.system(exit.system + "\n角色：" + settings.getAssistantOf(c).name + "\n" + exit.extra)
-                val summary = summarizeParts(v.material()) { input ->
+                val user = when (p.persona) {
+                    "继承" -> settings.personas.firstOrNull { it.enabled && it.id == settings.activePersonaId }?.name
+                    "自定义" -> p.user
+                    else -> null
+                }
+                val prompt = listOfNotNull(exit.system, "角色：" + settings.getAssistantOf(c).name,
+                    user?.takeIf { it.isNotBlank() }?.let { "用户：$it" }, exit.extra).joinToString("\n")
+                val system = UIMessage.system(prompt)
+                val budget = model.listenWindow() - estimateTokens(prompt) - exit.limit - 96
+                guard(budget > 0,"离房总结提示词超过模型容量")
+                val source = withContext(Dispatchers.Default) { v.material() }
+                val summary = summarizeParts(source, budget) { input ->
                     val req = RoomRequest(model,listOf(system,UIMessage.user(input)),exit.limit)
-                    val result = cleanSummary(complete(c,req,false,valid = { true }) {})
+                    val raw = complete(c,req,false,valid = { true }) {}
+                    val result = cleanSummary(raw, settings.displaySetting.customThought)
+                    log("离房总结 · 可见正文 ${raw.length} 字符 · 清理后 ${result.length} 字符")
                     guard(result.isNotBlank(),"离房摘要为空")
                     result
                 }
                 val done = v.copy(memory = summary, enabled = if (v.memory.isEmpty()) exit.inject else v.enabled, state = "已总结")
                 updateVisit(done)
                 if (automatic && exit.mode == "自动总结并回复" && !v.replied && timeline == null &&
-                    session.state.value.binding == null &&
-                    chat.resumeListeningStory(c.id,key.role,v.path,v.id,exit.trigger)) {
+                    session.state.value.binding == null && visits.value.none {
+                        it.chat == v.chat && it.role == v.role && it.started > v.started
+                    } && runCatching { chat.resumeListeningStory(c.id,key.role,v.path,v.id,exit.trigger) }.getOrDefault(false)) {
                     updateVisit(done.copy(replied = true, state = "已请求剧情回复"))
                 }
             } catch (e: Exception) {
@@ -113,8 +138,8 @@ internal class ListenBrain(
         ready.await()
         val result = storage {
             val record = load(key, path, profile(key.role).plan)
-            val legacy = visit("legacy-${key.chat}-${key.role}")
-            if (legacy != null && visits.value.none { it.id == legacy.id }) visits.value += legacy
+            val legacy = if (visits.value.any { it.id == "legacy-${key.chat}-${key.role}" }) null else visit("legacy-${key.chat}-${key.role}")
+            if (legacy != null && visits.value.none { it.id == legacy.id }) visits.value += legacy.index()
             record
         }
         cache.clear()
@@ -156,7 +181,7 @@ internal class ListenBrain(
         if (session.state.value.binding != null) return
         val old = state.value
         if (!force && old?.key == key && matches(key, old.record)) return
-        if ((old?.busy == true || old?.pending == true) && old.key != key) return
+        if (old?.busy == true && old.key != key) return
         preparing?.cancel()
         state.value = null
         val mark = ++ticket
@@ -167,7 +192,7 @@ internal class ListenBrain(
                 val record = load(key, c)
                 val profile = storage { profile(key.role) }
                 if (mark == ticket) {
-                    state.value = Review(key, record, c.title, s.getAssistantOf(c).name, profile.tool, profile = profile)
+                    state.value = Review(key, record, c.title, s.getAssistantOf(c).name, profile.tool, profile = profile, pending = record.awaitingReview)
                     bindAccount()
                 }
             } catch (_: Exception) { log("准备失败，请重新打开对话") }
@@ -186,6 +211,7 @@ internal class ListenBrain(
         ticket++
         preparing?.cancel()
         approved = null
+        state.value?.takeIf { it.pending }?.let { r -> enqueue { saveStory(r.key, r.record, false) } }
         state.value = null
     }
 
@@ -219,11 +245,12 @@ internal class ListenBrain(
         val room = session.state.value
         if (room.binding != null) return when {
             room.binding.conversation != key.chat || room.binding.assistant != key.role -> "其他对话正在使用一起听。"
+            room.paused -> "当前一起听已暂停，等待用户恢复。"
             room.room != null -> "已确认进入一起听房间。"
             else -> "已启动监听，尚未入房。"
         }
         if (preparing?.isActive == true) return "已有准备任务，请勿重复调用。"
-        if (state.value?.pending == true) return "已有待检阅任务，尚未入房。"
+        if (state.value?.let { it.pending && it.key == key && matches(key,it.record) } == true) return "已有待检阅任务，尚未入房。"
         val cutoff = conversation(key)
         val mark = ++ticket
         preparing = scope.launch {
@@ -232,17 +259,27 @@ internal class ListenBrain(
                 val profile = storage { profile(key.role) }
                 val r = Review(key, record, cutoff.title, store.awaitLoaded().getAssistantOf(cutoff).name, profile.tool, profile = profile,
                     busy = true, pending = true, status = "本轮回复结束后整理剧情")
+                if (record.awaitingReview) {
+                    state.value = r.copy(busy = false, status = "等待检阅")
+                    return@launch
+                }
                 state.value = r
                 bindAccount()
+                persist(key, record)
                 chat.getGenerationJobStateFlow(cutoff.id).first()?.join()
                 ensureActive()
                 guard(matches(key, record), "分支已变化，请重新准备")
+                if (!router.show(key)) notifyReview(app,key)
                 if (record.plan.reuse && record.summary.isNotBlank()) {
                     state.value = r.copy(busy = false, status = "沿用上次摘要，等待检阅")
-                } else summarize(r, conversation(key), "", mark)
+                } else {
+                    val progress = r.copy(status = "正在整理剧情")
+                    state.value = progress
+                    summarize(progress, conversation(key), "", mark)
+                }
             } catch (e: Exception) { ensureActive(); preparationError(key, e) }
         }
-        return "已创建一起听准备任务，回复结束后整理剧情。尚未监听或入房，请用户打开＋菜单的一起听检阅并确认。"
+        return "已创建一起听准备任务，回复结束后整理剧情。请等待用户检阅确认，尚未监听或入房。"
     }
 
     fun generate(r: Review, extra: String) {
@@ -282,7 +319,7 @@ internal class ListenBrain(
             currentCoroutineContext().ensureActive()
             throw ListenError(summaryFailure(e, modelStage = true))
         }
-        val cleaned = cleanSummary(text)
+        val cleaned = cleanSummary(text, settings.value.displaySetting.customThought)
         log("总结响应 · 可见正文 ${text.length} 字符 · 清理后 ${cleaned.length} 字符")
         guard(cleaned.isNotBlank(), if (text.isBlank()) "模型未返回正文，请检查模型和输出上限"
             else "清理后摘要为空，请让模型直接输出纯文字")
@@ -417,23 +454,38 @@ internal class ListenBrain(
         }
     }
     private var lastCheckpoint = 0L
+    val historyStart get() = timeline?.value?.started ?: Long.MAX_VALUE
     fun accepts(b: Binding, time: Long) = timeline?.value?.accepts(b, time) == true
-    fun end(reason: String) {
+    fun confirmEcho(local: String, remote: Bubble) {
+        val t = timeline ?: return
+        val existing = t.value.lines.indexOfFirst { it.own && it.id == local }
+        if (existing < 0) return // HTTP delivery coroutine will observe the acknowledged bubble.
+        val mapped = t.value.lines.toMutableList()
+        mapped[existing] = mapped[existing].copy(id = if (remote.fallbackId) "${remote.time}:${remote.text}" else remote.id)
+        t.messages(mapped)
+        checkpoint(t)
+    }
+
+    fun end(reason: String): Boolean {
         val t = timeline
         timeline = null
         active?.stop()
         active = null
         lastRequest.value = null
         state.value = null
-        val ended = t?.finish(reason, SystemClock.elapsedRealtime(), System.currentTimeMillis()) ?: return
+        val ended = t?.finish(reason, SystemClock.elapsedRealtime(), System.currentTimeMillis()) ?: return false
         val key = ListenKey(ended.chat,ended.role)
         val plan = cache[key]?.plan
-        val frozen = if (matches(key, ListenRecord(path = ended.path))) ended.copy(path = conversation(key).branch()) else ended
+        val sameBranch = matches(key, ListenRecord(path = ended.path))
+        val frozen = if (sameBranch) ended.copy(path = conversation(key).branch()) else ended
         updateVisit(frozen)
         if (plan != null && plan.exit.mode != "仅保存记录") scope.launch {
             io.withLock { }
-            summarizeVisit(frozen, plan, true)
+            val automatic = sameBranch && ended.path == frozen.path &&
+                chat.getGenerationJobStateFlow(Uuid.parse(key.chat)).first()?.isActive != true
+            summarizeVisit(frozen, plan, automatic)
         }
+        return true
     }
     fun accept(signal: ListenSignal, message: Bubble? = null) {
         val t = timeline ?: return
@@ -443,8 +495,10 @@ internal class ListenBrain(
         }
         val v = t.value
         if (message.sender != v.uid && message.sender != v.peer) return
-        val play = session.state.value.playback
-        val line = RoomLine(message.sender == v.uid, message.text, message.time, play?.song.orEmpty(),
+        val backfill = signal == ListenSignal.ConnectionChanged
+        val play = session.state.value.playback?.takeUnless { backfill }
+        val song = if (backfill) v.tracks.lastOrNull { it.time <= message.time }?.song else play?.song
+        val line = RoomLine(message.sender == v.uid, message.text, message.time, song.orEmpty(),
             play?.position(SystemClock.elapsedRealtime()),
             if (message.fallbackId) "${message.time}:${message.text}" else message.id, v.room,v.peer,v.uid)
         if (!t.append(line)) return

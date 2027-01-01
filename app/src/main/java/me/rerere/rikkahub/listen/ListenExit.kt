@@ -1,6 +1,7 @@
 package me.rerere.rikkahub.listen
 
 import kotlinx.serialization.Serializable
+import me.rerere.rikkahub.data.ai.transformers.estimateTokens
 
 @Serializable
 internal data class ExitPlan(
@@ -28,13 +29,30 @@ internal fun List<Visit>.experience(key: ListenKey, path: List<String>, once: St
             "共同听歌经历（对话第 ${it.path.size} 条后，作为记忆，不代表剧情时间流逝）\n${it.memory}"
         }
 
-internal suspend fun summarizeParts(source: String, ask: suspend (String) -> String): String {
+internal suspend fun summarizeParts(source: String, budget: Int, ask: suspend (String) -> String): String {
     var input = source
     repeat(6) {
-        if (input.length <= 12000) return ask(input)
-        val parts = input.chunked(12000)
-        input = parts.mapIndexed { index, part -> ask("按时间顺序第 ${index+1}/${parts.size} 段\n$part") }
+        if (estimateTokens(input) <= budget) return ask(input)
+        val pieces = mutableListOf<String>()
+        var start = 0
+        while (start < input.length) {
+            var low = start
+            var high = input.length
+            while (low < high) {
+                val middle = low + (high - low + 1) / 2
+                if (estimateTokens(input.substring(start,middle)) > budget) high = middle - 1 else low = middle
+            }
+            if (low < input.length && low > start && input[low - 1].isHighSurrogate()) low--
+            guard(low > start, "模型窗口太小，无法分段")
+            val boundary = input.lastIndexOf('\n', low-1)
+            val end = if (low < input.length && boundary >= start + (low-start)/2) boundary+1 else low
+            pieces.add(input.substring(start,end))
+            start = end
+        }
+        val merged = pieces.mapIndexed { index, part -> ask("按时间顺序第 ${index+1}/${pieces.size} 段\n$part") }
             .joinToString("\n", prefix = "按顺序合并以下各段记忆，避免重复。\n")
+        guard(estimateTokens(merged) < estimateTokens(input), "分段合并过长，请减小离房输出上限")
+        input = merged
     }
     throw ListenError("分段合并过长，请减小离房输出上限")
 }

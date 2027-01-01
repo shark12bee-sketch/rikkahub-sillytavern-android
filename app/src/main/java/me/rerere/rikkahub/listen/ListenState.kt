@@ -40,6 +40,9 @@ internal data class ListenState(
     val connected get() = reception == Reception.Live
 }
 
+internal fun Bubble.matchesEcho(next: Bubble) = !remote && sender == next.sender && text == next.text &&
+    next.time - time in -3000L..60000L
+
 // HTTP acknowledgement and NIM echo may arrive in either order. Match only
 // an unconfirmed local row, and consume it once, even for identical texts.
 internal fun List<Bubble>.received(next: Bubble, self: String): List<Bubble> {
@@ -49,8 +52,7 @@ internal fun List<Bubble>.received(next: Bubble, self: String): List<Bubble> {
     }
     if (duplicate) return this
     val local = if (next.sender != self) -1 else indexOfFirst {
-        !it.remote && it.sender == self && it.text == next.text &&
-            next.time - it.time in -3000L..60000L
+        it.matchesEcho(next)
     }
     return (filterIndexed { i, _ -> i != local } + next).sortedBy { it.time }.takeLast(200)
 }

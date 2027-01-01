@@ -92,10 +92,18 @@ window.addEventListener('message', function start(e) {
               onconnect() {
                 post('connected');
                 post('historyRequest');
-                room.getHistoryMsgs({timetag:Date.now(),limit:50,done(err,resp) {
-                  if (err || !resp) return post('historyError',{code:code(err)});
-                  receive(resp.msgs,true);
-                }});
+                function historyBefore(cursor) {
+                  const pageSize = 50;
+                  room.getHistoryMsgs({timetag:cursor,limit:pageSize,done(err,resp) {
+                    if (err || !Array.isArray(resp?.msgs)) return post('historyError',{code:code(err)});
+                    const batch = resp.msgs;
+                    receive(batch.filter(m => Number(m?.time) >= auth.since),true);
+                    const earliest = Math.min(...batch.map(m => Number(m?.time)).filter(t => t > 0));
+                    if (batch.length >= pageSize && earliest > auth.since && earliest < cursor)
+                      setTimeout(() => historyBefore(earliest),250);
+                  }});
+                }
+                historyBefore(Date.now());
               }});
           }});
         }});
@@ -109,7 +117,7 @@ window.addEventListener('message', function start(e) {
 
 @SuppressLint("SetJavaScriptEnabled")
 internal suspend fun listenToRoom(
-    context: Context, login: NimLogin, chat: String, trace: ChannelTrace,
+    context: Context, login: NimLogin, chat: String, since: Long, trace: ChannelTrace,
     log: (String) -> Unit, onEvent: (JsonObject) -> Unit,
 ): Unit = withContext(Dispatchers.Main.immediate) {
     require(ListenConfig.chatId.matches(chat))
@@ -195,7 +203,7 @@ internal suspend fun listenToRoom(
                                     authenticated = true
                                     val data = buildJsonObject {
                                         put("key", ListenConfig.nimApp); put("token", login.token)
-                                        put("account", login.account); put("chat", chat)
+                                        put("account", login.account); put("chat", chat); put("since", since)
                                     }
                                     try { p.postMessage(WebMessage(data.toString())) }
                                     catch (_: Exception) { fail("端口传输失败") }

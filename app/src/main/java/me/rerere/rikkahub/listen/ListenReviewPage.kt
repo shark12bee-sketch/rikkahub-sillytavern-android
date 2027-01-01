@@ -1,6 +1,8 @@
 package me.rerere.rikkahub.listen
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -414,26 +416,6 @@ internal fun ColumnScope.ReviewContent(
                 }
             }
         }
-        val ended = visits.filter { it.ended != null && it.belongs(r.key, path) }
-        if (ended.isNotEmpty()) Group {
-            Section("离房经历", first = true) {
-                ended.forEach { v ->
-                    androidx.compose.runtime.key(v.id) {
-                        Section("${java.util.Date(v.started)} · ${v.state}") {
-                            Caption("${v.tracks.size} 首 · ${v.lines.size} 条气泡")
-                            if (v.state != "总结中") {
-                                var draftMemory by remember(v.memory) { mutableStateOf(v.memory) }
-                                Field("经历摘要", draftMemory) { draftMemory = it }
-                                Toggle("注入主对话", v.enabled) { brain.updateVisit(v.copy(enabled = it)) }
-                                Action("保存经历") { brain.updateVisit(v.copy(memory = draftMemory.trim(), state = "已编辑")) }
-                                Action("重新总结") { brain.summarizeVisit(v, plan) }
-                                Action("删除摘要") { brain.updateVisit(v.copy(memory = "", enabled = false, state = "仅记录")) }
-                            }
-                        }
-                    }
-                }
-            }
-        }
         GroupTitle("请求预览", "不调用模型")
         Group {
             Section("总结请求", first = true, open = preview == true,
@@ -597,6 +579,90 @@ private fun PlanEditor(p: ListenPlan, s: Settings, models: Map<String, String>, 
             Field("主动回复提示词", x.trigger) { change(x.copy(trigger = it)) }
             Toggle("将摘要注入主对话", x.inject) { change(x.copy(inject = it)) }
             Toggle("下次一起听携带最近的离房摘要", x.carry) { change(x.copy(carry = it)) }
+        }
+    }
+}
+
+@Composable
+internal fun ListeningHistory(brain: ListenBrain, owner: ListenKey) {
+    val entries by brain.visits.collectAsStateWithLifecycle()
+    val chat by remember(owner) { brain.watch(owner) }.collectAsStateWithLifecycle()
+    val review by brain.review.collectAsStateWithLifecycle()
+    val plan = review?.takeIf { it.key == owner }?.record?.plan
+    val rows = remember(chat, entries, owner) {
+        val branch = chat.branch()
+        entries.filter { it.ended != null && it.belongs(owner, branch) }.sortedByDescending { it.started }
+    }
+    if (rows.isEmpty()) Caption("此对话分支暂无已结束的一起听记录")
+    LazyColumn(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(rows, key = { it.id }) { header ->
+            val stats = header.stats ?: return@items
+            val title = remember(header.started) {
+                java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date(header.started))
+            }
+            Group {
+                Section(title, note = "约 ${stats.played / 60000} 分 ${stats.played / 1000 % 60} 秒 · ${stats.songs} 首 · ${stats.bubbles} 条 · ${header.state}", first = true) {
+                    var error by remember(header) { mutableStateOf(false) }
+                    var full by remember(header) { mutableStateOf<Visit?>(null) }
+                    LaunchedEffect(header) {
+                        full = runCatching { brain.details(header) }.getOrNull()
+                        error = full == null
+                    }
+                    val v = full
+                    when {
+                        error -> Caption("无法读取记录，请重新展开")
+                        v == null -> Caption("正在读取…")
+                        else -> VisitDetail(brain,plan,v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VisitDetail(brain: ListenBrain, plan: ListenPlan?, v: Visit) {
+    Caption(v.reason)
+    if (v.state != "总结中") {
+        var draft by remember(v.id,v.memory) { mutableStateOf(v.memory) }
+        var deleting by remember { mutableStateOf(false) }
+        Field("离房经历摘要", draft) { draft = it }
+        Toggle("注入原对话", v.enabled) { brain.updateVisit(v.copy(enabled = it)) }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Action("保存", Modifier.weight(1f), enabled = draft.isNotBlank()) {
+                brain.updateVisit(v.copy(memory = draft.trim(), state = "已编辑"))
+            }
+            Action("重新总结", Modifier.weight(1.5f), enabled = plan != null && !v.id.startsWith("legacy-")) {
+                if (plan != null) brain.summarizeVisit(v,plan)
+            }
+            Action("删除", Modifier.weight(1f), enabled = v.memory.isNotBlank()) { deleting = true }
+        }
+        if (deleting) AlertDialog(onDismissRequest = { deleting = false },
+            title = { Text("删除摘要并停止注入？") }, text = { Text("歌曲与弹幕记录将保留。") },
+            confirmButton = { TextButton({
+                deleting = false
+                brain.updateVisit(v.copy(memory = "", enabled = false, state = "仅记录"))
+            }) { Text("删除摘要") } }, dismissButton = { TextButton({ deleting = false }) { Text("取消") } })
+    }
+    fun time(ms: Long) = java.text.SimpleDateFormat("HH:mm:ss",java.util.Locale.getDefault()).format(java.util.Date(ms))
+    Section("歌曲时间线", note = "${v.tracks.size} 首") {
+        v.tracks.forEach { track ->
+            Text("${time(track.time)}  ${track.name.ifBlank { track.song }}  ${track.artist}")
+            Caption("约播放 ${track.played / 1000} 秒")
+            track.actions.forEach { Caption(it.substringAfter(' ')) }
+        }
+        v.actions.forEach { Caption(it.substringAfter(' ')) }
+    }
+    Section("双方气泡", note = "${v.lines.size} 条") {
+        LazyColumn(Modifier.fillMaxWidth().heightIn(max = 400.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(v.lines) { msg ->
+                Column {
+                    Caption(listOfNotNull(time(msg.time), if (msg.own) "角色" else "用户",
+                        msg.song.takeIf { it.isNotBlank() }?.let { "歌曲 $it" },
+                        msg.progress?.let { "${it/1000}s" }).joinToString(" · "))
+                    Text(msg.text)
+                }
+            }
         }
     }
 }

@@ -456,6 +456,7 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
         else -> false
     } || isDenied || images.isNotEmpty()
 
+    val openListen = me.rerere.rikkahub.listen.LocalOpenListening.current
     ControlledChainOfThoughtStep(
         expanded = expanded,
         onExpandedChange = { expanded = it },
@@ -483,7 +484,9 @@ fun ChainOfThoughtScope.ChatMessageToolStep(
                 overflow = TextOverflow.Ellipsis,
             )
         },
-        extra = if (isPending && onToolApproval != null) {
+        extra = if (tool.isExecuted && tool.toolName == "start_listen_together" && openListen != null) {
+            { androidx.compose.material3.FilledTonalButton(onClick = openListen) { Text("查看准备任务") } }
+        } else if (isPending && onToolApproval != null) {
             {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),

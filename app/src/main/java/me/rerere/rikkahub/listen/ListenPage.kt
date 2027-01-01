@@ -46,7 +46,7 @@ import org.koin.compose.koinInject
 
 private fun clock(t: Long) = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date(t))
 private fun duration(ms: Long?) = if (ms == null) "--:--" else "%d:%02d".format(ms / 60000, ms / 1000 % 60)
-private enum class Panel(val title: String) { Home("一起听"), Context("一起听设置"), Settings("陪听账号"), Logs("连接详情") }
+private enum class Panel(val title: String) { Home("一起听"), Context("一起听设置"), Settings("陪听账号"), Logs("连接详情"), History("一起听历史") }
 
 @Composable
 internal fun ListenPage(conversation: String, assistant: String, close: () -> Unit) {
@@ -107,6 +107,7 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                             Box {
                                 IconButton(onClick = { more = true }) { Icon(HugeIcons.MoreVertical, "更多操作") }
                                 DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
+                                    DropdownMenuItem({ Text("一起听历史") }, { more = false; panel = Panel.History })
                                     DropdownMenuItem({ Text("连接详情与日志") }, { more = false; panel = Panel.Logs })
                                     state.playback?.let { track ->
                                         DropdownMenuItem({ Text("导入这首歌的 LRC") }, {
@@ -131,6 +132,7 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
             Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).padding(horizontal = 16.dp)) {
                 when {
                     !mine -> Text("另一个对话正在一起听，请回到原对话操作。")
+                    panel == Panel.History -> ListeningHistory(session.brain, key)
                     panel == Panel.Logs -> Diagnostics(state, session)
                     panel == Panel.Settings -> AccountSettings(state, session)
                     panel == Panel.Context && state.paused && review?.key == key ->

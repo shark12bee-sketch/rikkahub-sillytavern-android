@@ -138,6 +138,7 @@ class GenerationLoop(
         workspaceCwd: String? = null,
         generationType: me.rerere.rikkahub.data.model.GenerationType = me.rerere.rikkahub.data.model.GenerationType.NORMAL,
         listenMemory: String = "",
+        listenTrigger: String? = null,
         maxTokensOverride: Int? = null,
         // 后台生成（主动消息）：没有界面等用户回答，HITL 工具不挂起而是直接判为拒绝
         headless: Boolean = false,
@@ -435,6 +436,7 @@ class GenerationLoop(
                     conversationLorebookIds = conversationLorebookIds,
                     prebuiltSystemMessages = prebuiltSystemMessages,
                     prebuiltRecentChats = prebuiltRecentChats,
+                    listenTrigger = listenTrigger?.takeIf { stepIndex == 0 },
                     ragRecall = ragRecall,
                     workspaceCwd = workspaceCwd,
                     generationType = generationType,
@@ -694,6 +696,7 @@ class GenerationLoop(
         generationType: me.rerere.rikkahub.data.model.GenerationType = me.rerere.rikkahub.data.model.GenerationType.NORMAL,
         maxTokensOverride: Int? = null,
         prebuiltRecentChats: String = "",
+        listenTrigger: String? = null,
         ragRecall: List<MemoryChunk> = emptyList(),
     ) {
         val limitedChat = messages.limitContext(assistant.contextMessageLimit)
@@ -1022,8 +1025,14 @@ class GenerationLoop(
         // 系统提示词转义：将所有消息中的 < > 转为 HTML 实体，绕过中转站 WAF 拦截
         // 不仅转义 SYSTEM 消息（工具提示词、system-reminder），也转义 USER 消息
         // 中的 XML 标签（如 <time_reminder>），避免任何角色的消息触发 WAF
+        // The departure instruction is request-only. Never append the answer to an existing RP turn.
+        val requestContext = if (listenTrigger.isNullOrBlank()) internalMessages
+            else internalMessages + UIMessage.system(listenTrigger)
+        if (listenTrigger != null && messages.lastOrNull()?.role == MessageRole.ASSISTANT) {
+            messages = messages + UIMessage(role = MessageRole.ASSISTANT, parts = emptyList(), modelId = model.id)
+        }
         val escapedMessages = if (settings.huadengSettings.enableSystemPromptEscape) {
-            internalMessages.map { msg ->
+            requestContext.map { msg ->
                 msg.copy(
                     parts = msg.parts.map { part ->
                         if (part is UIMessagePart.Text) {
@@ -1035,7 +1044,7 @@ class GenerationLoop(
                 )
             }
         } else {
-            internalMessages
+            requestContext
         }
 
         // 提示词查看器：缓存最终发送给模型的完整消息列表（转义后），供聊天抽屉"查看提示词"调试入口渲染。

@@ -49,7 +49,7 @@ internal data class RoomLine(
 internal data class ListenRecord(
     val plan: ListenPlan = ListenPlan(), val summary: String = "",
     val path: List<String> = emptyList(), val summaryPath: List<String> = emptyList(),
-    val history: List<RoomLine> = emptyList(),
+    val history: List<RoomLine> = emptyList(), val awaitingReview: Boolean = false,
 )
 
 internal enum class Trigger { Join, Reply, Song, Timer }

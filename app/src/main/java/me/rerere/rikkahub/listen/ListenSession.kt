@@ -272,7 +272,7 @@ internal class ListenSession(private val app: Context) {
                     throw e
                 }
                 if (room == null) {
-                    if (s.room != null || s.pendingRoom != null) { brain.end("房间已结束"); log("房间已结束"); break }
+                    if (s.room != null || s.pendingRoom != null) { endVisit("房间已结束"); log("房间已结束"); break }
                     if (joining != null && ++missesAfterAccept <= 3) {
                         delay(2000)
                         continue
@@ -314,7 +314,7 @@ internal class ListenSession(private val app: Context) {
                         throw ListenError("房间成员信息暂缺")
                     }
                     if ((expected != null && expected != room.id) || !room.valid(b.uid, b.peer)) {
-                        brain.end("房间或成员变化")
+                        endVisit("房间或成员变化")
                         log("房间或成员不符，已停止收发")
                         break
                     }
@@ -486,7 +486,7 @@ internal class ListenSession(private val app: Context) {
                 try {
                     val login = client.nim()
                     trace.step("云信凭据已获取", "SDK 获取与校验")
-                    listenToRoom(app, login, room.chat, trace, ::log) { data ->
+                    listenToRoom(app, login, room.chat, brain.historyStart, trace, ::log) { data ->
                         if (current()) when (data.str("kind")) {
                             "connected" -> {
                                 connectedAt = SystemClock.elapsedRealtime()
@@ -517,13 +517,16 @@ internal class ListenSession(private val app: Context) {
     private fun incoming(data: JsonObject, b: Binding) {
         val msg = data.bubble(b) { log("过滤气泡 · $it") } ?: return
         if (s.binding !== b || !brain.accepts(b, msg.time)) return
+        if (msg.sender != b.uid && msg.sender != b.peer) return
+        val echo = if (msg.sender == b.uid) s.bubbles.firstOrNull { it.matchesEcho(msg) } else null
         val next = s.bubbles.received(msg, b.uid)
         if (next === s.bubbles) return
         s = s.copy(bubbles = next)
         if (!s.paused && data.str("history") != "true" && msg.sender == b.peer) {
             event(ListenSignal.UserMessageReceived, msg)
             if (SystemClock.elapsedRealtime() - (s.playback?.checked ?: 0) > 3500L) refresh?.trySend(Unit)
-        } else if (msg.sender == b.peer) brain.accept(ListenSignal.ConnectionChanged, msg)
+        } else if (echo != null) brain.confirmEcho(echo.id, msg)
+        else brain.accept(ListenSignal.ConnectionChanged, msg)
     }
 
     suspend fun sendReply(text: String, b: Binding, room: Room, valid: () -> Boolean): Boolean {
@@ -546,19 +549,25 @@ internal class ListenSession(private val app: Context) {
             currentCoroutineContext().ensureActive()
         } finally {
             if (s.binding === b) {
+                val echoed = if (s.bubbles.none { it.id == local.id })
+                    s.bubbles.firstOrNull { it.remote && local.matchesEcho(it) } else null
                 s = s.copy(bubbles = s.bubbles.map {
                     if (it.id == local.id) it.copy(delivery = if (sent) Delivery.Sent else Delivery.Failed) else it
                 })
-                if (sent) event(ListenSignal.OwnMessageConfirmed, local.copy(delivery = Delivery.Sent))
+                if (sent || echoed != null) event(ListenSignal.OwnMessageConfirmed, echoed ?: local.copy(delivery = Delivery.Sent))
                 log(if (sent) "发送接口已确认" else "发送未确认，未自动重发")
             }
         }
         return sent
     }
 
+    private fun endVisit(reason: String) {
+        if (brain.end(reason)) event(ListenSignal.RoomExited)
+    }
+
     fun stop() {
         if (s.binding == null || s.stopping) return
-        brain.end("主动结束本次一起听")
+        endVisit("主动结束本次一起听")
         s = s.copy(stopping = true)
         status("正在停止")
         running?.cancel()
@@ -571,7 +580,7 @@ internal class ListenSession(private val app: Context) {
         if (s.binding !== owner || s.stopping || s.room?.confirms(target, owner) != true) return
         s = s.copy(busy = true)
         val task = running
-        brain.end("主动退出房间")
+        endVisit("主动退出房间")
         stop()
         accountScope.launch {
             task?.join()
@@ -603,7 +612,6 @@ internal class ListenSession(private val app: Context) {
         accept = null
         joining = null
         brain.interrupt()
-        if (s.room != null && !s.paused && s.stopping) event(ListenSignal.RoomExited)
         status(label)
         s = s.copy(binding = null, reception = Reception.Idle, stopping = false, paused = false, resuming = false, pendingRoom = null, room = null, invite = null,
             playback = null, lyrics = emptyList(), bubbles = emptyList())
