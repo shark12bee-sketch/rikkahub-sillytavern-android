@@ -67,9 +67,12 @@ internal fun ListenPlan.format(song: Boolean): String = buildString {
     if (song) append("另提供 previousMessages 数组，写同一首歌若刚刚切走时的说法。")
 }
 
-private val unsafe = Regex("""[\p{Cc}\p{Cf}<>【】\[\]{}（）()*_`#]|(?:系统提示|旁白|动作描写|工具调用|内心|状态栏|推理过程|角色设定|时间[:：]|地点[:：]|system\s*:|assistant\s*:|tool_calls?|chain.of.thought|nextWakeupSeconds|reasoning|https?://)""", RegexOption.IGNORE_CASE)
+private val unsafe = Regex("""[\p{Cc}\p{Cf}<>【】\[\]{}（）()*_`#]|(?:^\s*(?:他|她|角色|你)(?:轻轻|缓缓|笑着|看着|听着|低声|转身|伸手|抬起|微微)|^.{1,10}(?:说|道|回答)[:：]|系统提示|旁白|动作描写|工具调用|内心|状态栏|推理过程|角色设定|时间[:：]|地点[:：]|system\s*:|assistant\s*:|tool_calls?|chain.of.thought|nextWakeupSeconds|reasoning|https?://)""", RegexOption.IGNORE_CASE)
 
-internal fun parseAnswer(raw: String, p: ListenPlan, song: Boolean, forbidden: List<String> = emptyList()): Answer {
+internal fun parseAnswer(raw: String, p: ListenPlan, song: Boolean, forbidden: List<String> = emptyList(),
+    transform: (String) -> String = { it },
+): Answer {
+    guard(raw.length <= 16384, "模型输出过长")
     val obj = runCatching { json(raw) }.getOrNull() ?: throw ListenError("输出不是完整 JSON")
     guard(obj.keys.all { it in setOf("action", "messages", "nextWakeupSeconds") || (song && it == "previousMessages") }, "未允许的输出字段")
     val silent = obj.str("action") == "silent"
@@ -79,7 +82,7 @@ internal fun parseAnswer(raw: String, p: ListenPlan, song: Boolean, forbidden: L
         guard(items.size <= p.count && silent == items.isEmpty(), "气泡数量不符")
         return items.map { element ->
             guard(element is JsonPrimitive && element.isString, "气泡必须为文字")
-            var body = element.jsonPrimitive.content.trim()
+            var body = transform(element.jsonPrimitive.content).trim()
             if (p.regex == "自定义" && p.outputStrip.isNotBlank()) body = body.replace(Regex(p.outputStrip), "").trim()
             guard(body.isNotBlank() && body.codePointCount(0, body.length) <= p.length, "气泡为空或过长")
             guard(!unsafe.containsMatchIn(body) && forbidden.none { it.isNotBlank() && body.contains(it, true) }, "过滤非聊天内容")

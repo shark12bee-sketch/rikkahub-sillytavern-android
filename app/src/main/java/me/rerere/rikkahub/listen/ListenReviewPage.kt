@@ -14,7 +14,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.data.datastore.Settings
 
 @Composable
-private fun Section(name: String, body: @Composable ColumnScope.() -> Unit) {
+private fun Section(name: String, body: @Composable () -> Unit) {
     var show by remember { mutableStateOf(false) }
     HorizontalDivider()
     TextButton({ show = !show }, Modifier.fillMaxWidth()) {
@@ -119,12 +119,15 @@ internal fun ColumnScope.Preparation(
         state.peer != state.account.uid && !state.peer.startsWith("0") && !state.busy
     Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(r.role + " · " + r.title, style = MaterialTheme.typography.titleMedium)
-        Text("弹幕 · " + if (rec.plan.ai) models[rec.plan.model].orEmpty() else "仅手动发送")
-        Text("总结 · ${models[rec.plan.summaryModel]} · ${rec.plan.summaryRange}")
+        val currentModel = runCatching { ListenPlan().modelFor(s, chat, false) }.getOrNull()
+        val currentLabel = currentModel?.let { it.displayName.ifBlank { it.modelId } } ?: "模型不可用"
+        fun modelLabel(id: String) = if (id.isBlank()) currentLabel else models[id] ?: "模型已移除"
+        Text("弹幕 · " + if (rec.plan.ai) modelLabel(rec.plan.model) else "仅手动发送")
+        Text("总结 · ${modelLabel(rec.plan.summaryModel)} · ${rec.plan.summaryRange}")
         Text("主对话 · ${rec.plan.rpMode}    世界书 ${rec.plan.books.size} 本    预设 · ${rec.plan.preset.ifBlank { "无" }}")
         OutlinedButton(configure, Modifier.fillMaxWidth(), enabled = !r.busy) { Text("提示词与上下文 · 模型与工具") }
         if (r.status.isNotEmpty()) Text(r.status, color = MaterialTheme.colorScheme.primary)
-        if (rec.summaryPath.isNotEmpty() && path != rec.summaryPath) Text("摘要对应第 ${rec.summaryPath.size} 条消息，对话已更新，可重新总结。")
+        if (rec.summary.isNotBlank() && path != rec.summaryPath) Text("摘要对应第 ${rec.summaryPath.size} 条消息，对话已更新，可重新总结。")
         if (r.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         else {
             Toggle("使用剧情摘要", rec.plan.useSummary) { brain.save(r.copy(record = rec.copy(plan = rec.plan.copy(useSummary = it)))) }
@@ -168,7 +171,7 @@ private fun PlanEditor(p: ListenPlan, s: Settings, models: Map<String, String>, 
         Field("自定义人设或补充", p.extra) { set(p.copy(extra = it)) }
         Pick("用户设定", p.persona, choices("继承","关闭","自定义")) { set(p.copy(persona = it)) }
         if (p.persona == "自定义") Field("用户设定", p.user) { set(p.copy(user = it)) }
-        Toggle("带入角色已开启的记忆", p.memory) { set(p.copy(memory = it)) }
+        Toggle("带入已开启的角色私有记忆（不含全局）", p.memory) { set(p.copy(memory = it)) }
     }
     Section("独立预设与模式注入") {
         Pick("预设", p.preset, mapOf("" to "无") + s.huadengSettings.tavernPresets.keys.associateWith { it }) { set(p.copy(preset = it)) }

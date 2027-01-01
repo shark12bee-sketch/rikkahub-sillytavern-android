@@ -299,6 +299,7 @@ internal class ListenSession(private val app: Context) {
                 delay(ListenConfig.retry(attempts++))
             }
         }
+        brain.end()
         music?.cancelAndJoin()
         stopChannel()
     }

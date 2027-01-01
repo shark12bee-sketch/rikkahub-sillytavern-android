@@ -42,11 +42,12 @@ internal class ListenBrain(
     val settings get() = store.settingsFlow
     private val codec = Json { ignoreUnknownKeys = true; encodeDefaults = true }
     private val io = Mutex()
-    private val cache = mutableMapOf<ListenKey, ListenRecord>()
+    private val cache = linkedMapOf<ListenKey, ListenRecord>()
     private val state = MutableStateFlow<Review?>(null)
     val review = state.asStateFlow()
     private val usage = MutableStateFlow(RoomStats())
     val stats = usage.asStateFlow()
+    val lastRequest = MutableStateFlow<RoomRequest?>(null)
     private var preparing: Job? = null
     private var active: RoomInteraction? = null
     private var ticket = 0
@@ -73,6 +74,7 @@ internal class ListenBrain(
             if (f.baseFile.exists()) codec.decodeFromString<ListenRecord>(f.readFully().decodeToString()) else ListenRecord()
         }
         val path = c.branch()
+        if (cache.size >= 4 && key !in cache) cache.remove(cache.keys.first())
         return (if (path.extendsPath(saved.path) && path.extendsPath(saved.summaryPath)) saved
             else ListenRecord(plan = saved.plan)).copy(path = path).also { cache[key] = it }
     }
@@ -90,10 +92,13 @@ internal class ListenBrain(
         }
     }
     fun watch(key: ListenKey) = chat.getConversationFlow(Uuid.parse(key.chat))
-    private fun conversation(key: ListenKey) = chat.getConversationFlow(Uuid.parse(key.chat)).value
+    private fun conversation(key: ListenKey) = watch(key).value
     private fun matches(key: ListenKey, record: ListenRecord): Boolean {
         val c = conversation(key)
-        return c.assistantId.toString() == key.role && c.branch().extendsPath(record.path)
+        return c.id.toString() == key.chat && c.assistantId.toString() == key.role &&
+            c.messageNodes.size >= record.path.size && record.path.indices.all {
+                c.messageNodes[it].currentMessage.id.toString() == record.path[it]
+            }
     }
 
     fun open(key: ListenKey, force: Boolean = false) {
@@ -185,7 +190,7 @@ internal class ListenBrain(
     }
 
     fun generate(r: Review, summary: Boolean, extra: String = "", previewSummary: Boolean = false) {
-        if (r.busy || state.value?.key != r.key) return
+        if (r.busy || state.value != r || !matches(r.key, r.record)) return
         val snapshot = conversation(r.key)
         val mark = ++ticket
         state.value = r.copy(busy = true, status = if (summary) "正在整理剧情" else "正在组装预览", preview = "")
@@ -208,9 +213,10 @@ internal class ListenBrain(
             it.uid == account.account?.uid && it.peer == account.peer
         }), moment, extra)
         val output = if (summary) {
-            val text = complete(c, req, false) {}
-            guard(text.isNotBlank(), "没有可用摘要")
-            rec.copy(summary = cleanStory(text), summaryPath = c.branch())
+            val text = complete(c, req, false, valid = { matches(r.key, rec) }) {}
+            val cleaned = cleanStory(text)
+            guard(cleaned.isNotBlank(), "没有可用摘要")
+            rec.copy(summary = cleaned, summaryPath = c.branch())
         } else rec
         if (mark != ticket) return
         guard(matches(r.key, rec), "分支已变化，结果未采用")
@@ -223,21 +229,26 @@ internal class ListenBrain(
         val s = store.awaitLoaded()
         return withContext(Dispatchers.Default) {
             val a = s.getAssistantOf(c)
-            val memory = if (record.plan.memory && a.enableMemory)
+            val memory = if (record.plan.memory && a.enableMemory && !a.useGlobalMemory)
                 memories.getFiles(a.memoryId).joinToString("\n") { it.content } else ""
             assembleRoom(s, c, record, moment, extra, memory)
         }
     }
 
-    suspend fun complete(c: Conversation, request: RoomRequest, count: Boolean, started: () -> Unit): String =
-        listeningLane.secondary {
+    suspend fun complete(c: Conversation, request: RoomRequest, count: Boolean, proactive: Boolean = false,
+        valid: () -> Boolean, started: () -> Unit): String =
+        listeningLane.secondary(proactive) {
             val s = store.awaitLoaded()
             val m = request.model
             val provider = m.findProvider(s.providers) ?: throw ListenError("供应商不可用")
             val impl = providers.getProviderByType(provider)
-            val params = me.rerere.ai.provider.TextGenerationParams(model = m, maxTokens = request.maxTokens,
+            val params = TextGenerationParams(model = m, maxTokens = request.maxTokens,
                 customHeaders = m.customHeaders, customBody = m.customBodies)
-            if (count) usage.value = usage.value.copy(requests = usage.value.requests + 1)
+            guard(valid(), "对话或房间已变化，请求已取消")
+            if (count) {
+                lastRequest.value = request
+                usage.value = usage.value.copy(requests = usage.value.requests + 1)
+            }
             val result = withTimeout(90000) {
                 if (s.getAssistantOf(c).streamOutput) {
                     val handler = StreamChunkHandler(m)
@@ -274,6 +285,7 @@ internal class ListenBrain(
     fun end() {
         active?.stop()
         active = null
+        lastRequest.value = null
         state.value = null
     }
     fun accept(signal: ListenSignal, message: Bubble? = null) { active?.accept(signal, message) }

@@ -6,6 +6,7 @@ import me.rerere.ai.core.MessageRole
 import me.rerere.ai.provider.Model
 import me.rerere.ai.ui.UIMessage
 import me.rerere.ai.ui.UIMessagePart
+import me.rerere.rikkahub.data.ai.withoutCustomThoughtForRequest
 import me.rerere.rikkahub.data.ai.transformers.*
 import me.rerere.rikkahub.data.datastore.Settings
 import me.rerere.rikkahub.data.datastore.findModelById
@@ -41,7 +42,10 @@ private fun Conversation.history(p: ListenPlan, summary: Boolean, s: Settings, a
         else -> selected
     }
     val custom = if (p.regex == "自定义" && p.strip.isNotBlank()) Regex(p.strip) else null
-    val messages = scope.mapNotNull {
+    val thoughts = s.displaySetting.customThought
+    val messages = scope.withoutCustomThoughtForRequest(
+        if (summary && p.clean) thoughts.copy(excludeFromRequests = true) else thoughts
+    ).mapNotNull {
         var text = it.plain()
         if (p.clean && summary) text = cleanStory(text)
         if (custom != null) text = text.replace(custom, "")
@@ -78,7 +82,7 @@ internal fun assembleRoom(
         personality = src.personality.takeIf { "性格" in p.card }.orEmpty(),
         scenario = src.scenario.takeIf { "背景" in p.card }.orEmpty(),
         mesExample = src.mesExample.takeIf { "示例" in p.card }.orEmpty(),
-        systemPrompt = "", embeddedBook = null,
+        systemPrompt = "", postHistoryInstructions = "", embeddedBook = null,
     ) }
     val persona = if (summary && !p.summaryPersona) "" else when (p.persona) {
         "自定义" -> p.user
@@ -116,7 +120,7 @@ internal fun assembleRoom(
     messages += history
     if (moment != null) {
         val eventIds = moment.messages.map { it.id }.toSet()
-        val prior = record.history.filterNot { it.id in eventIds }
+        val prior = record.history.filterNot { it.id in eventIds && it.room == moment.messages.firstOrNull()?.room }
         val recent = if (p.historyTokens > 0) prior.withinBudget(p.historyTokens) { estimateTokens(it.text) + 4 }
             else prior.takeLast(p.historyCount)
         recent.forEach { messages += if (it.own) UIMessage.assistant(it.text) else UIMessage.user(it.text) }

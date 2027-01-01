@@ -4,6 +4,13 @@ import java.net.URLEncoder
 import kotlinx.serialization.json.*
 import org.junit.Assert.*
 import org.junit.Test
+import me.rerere.ai.provider.Model
+import me.rerere.ai.provider.ProviderSetting
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.datastore.Settings
+import me.rerere.rikkahub.data.model.Assistant
+import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.MessageNode
 import kotlinx.coroutines.*
 
 class ListenTest {
@@ -211,5 +218,42 @@ class ListenTest {
         done.complete(Unit)
         joinAll(job,queued,main)
         assertEquals(listOf("main","queued"), seen)
+    }
+
+    @Test fun foregroundPreemptsOnlyProactiveModelCall() = runBlocking {
+        val lane = ListenLane()
+        val background = launch(start = CoroutineStart.UNDISPATCHED) {
+            lane.secondary(proactive = true) { awaitCancellation() }
+        }
+        withTimeout(3000) { lane.main { assertTrue(background.isCancelled) } }
+        background.join()
+    }
+
+    @Test fun isolatedAssemblyPreservesRpAndIncludesIncomingExactlyOnce() {
+        val model = Model(modelId = "fixture")
+        val assistant = Assistant(name = "测试角色", systemPrompt = "RP_PRIVATE")
+        val settings = Settings(chatModelId = model.id, providers = listOf(ProviderSetting.OpenAI(models = listOf(model))),
+            assistantId = assistant.id, assistants = listOf(assistant))
+        val original = "RP_RECENT```STATUS_BLOCK```"
+        val chat = Conversation(assistantId = assistant.id, messageNodes = listOf(
+            UIMessage.user("RP_OLD"), UIMessage.user("RP_TURN"), UIMessage.assistant(original)
+        ).map { MessageNode(messages = listOf(it)) })
+        val incoming = RoomLine(false,"INCOMING",1,"12",3000,"id","room","peer","self")
+        val e = Moment(Trigger.Reply, Playback("12","PLAY",3000L,0L), emptyList(),listOf(incoming))
+        val r = ListenRecord(summary="SUMMARY",history=listOf(incoming))
+        val default = assembleRoom(settings,chat,r,e)
+        val body = default.messages.joinToString { it.plain() }
+        assertFalse(body.contains("RP_"))
+        assertTrue(body.contains("SUMMARY"))
+        assertEquals(1, Regex("INCOMING").findAll(body).count())
+        assertTrue(body.contains("3000"))
+        val recent = r.copy(plan=r.plan.copy(rpMode="最近轮次",rpRounds=1,summaryRounds=1))
+        val preview = assembleRoom(settings,chat,recent,e).preview()
+        assertTrue(preview.contains("RP_TURN") && preview.contains("RP_RECENT"))
+        assertFalse(preview.contains("RP_OLD") || preview.contains("RP_PRIVATE"))
+        val summary = assembleRoom(settings,chat,recent,null).preview()
+        assertFalse(summary.contains("STATUS_BLOCK") || summary.contains("INCOMING"))
+        assertTrue(summary.contains("RP_RECENT"))
+        assertEquals(original,chat.currentMessages.last().plain())
     }
 }

@@ -3,7 +3,10 @@ package me.rerere.rikkahub.listen
 import android.os.SystemClock
 import kotlin.random.Random
 import kotlinx.coroutines.*
+import me.rerere.ai.ui.UIMessage
+import me.rerere.rikkahub.data.ai.transformers.forPromptRegexes
 import me.rerere.rikkahub.data.model.Conversation
+import me.rerere.rikkahub.data.model.getAssistantOf
 
 internal class RoomInteraction(
     private val brain: ListenBrain, private val session: ListenSession, parent: CoroutineScope,
@@ -28,7 +31,7 @@ internal class RoomInteraction(
     private val state get() = session.state.value
 
     private fun alive() = scope.isActive && state.binding === owner && !state.stopping &&
-        state.room?.confirms(room, owner) == true && valid()
+        state.room?.let { it.id == room.id && it.valid(owner.uid, owner.peer) } == true && valid()
 
     private fun snapshot(trigger: Trigger): Moment {
         val playback = state.playback
@@ -59,6 +62,7 @@ internal class RoomInteraction(
     fun stop() { scope.cancel() }
 
     fun accept(signal: ListenSignal, msg: Bubble?) {
+        if (msg == null && signal != ListenSignal.TrackChanged) return
         if (!alive()) return
         if (msg != null) {
             val own = msg.sender == owner.uid
@@ -132,17 +136,27 @@ internal class RoomInteraction(
         val c = current()
         val request = brain.request(c, record, moment)
         if (!alive()) return
-        val raw = brain.complete(c, request, true) { hasText = true }
+        val raw = brain.complete(c, request, true, moment.kind != Trigger.Reply, valid = {
+            alive() && (moment.kind != Trigger.Song || moment.version == version)
+        }) { hasText = true }
         if (!alive()) return
-        val rules = brain.settings.value.displaySetting.customThought.rules
-        val answer = parseAnswer(raw, p, moment.kind == Trigger.Song,
-            rules.flatMap { listOf(it.startTag, it.endTag) })
+        val settings = brain.settings.value
+        val rules = settings.displaySetting.customThought.rules
+        val answer = withContext(Dispatchers.Default) {
+            parseAnswer(raw, p, moment.kind == Trigger.Song,
+                rules.filter { it.enabled }.flatMap { listOf(it.startTag, it.endTag) }) { text ->
+                if (p.regex != "继承") text else {
+                    val a = settings.getAssistantOf(c)
+                    listOf(UIMessage.assistant(text)).forPromptRegexes(settings, a, a.modeInjectionIds).single().plain()
+                }
+            }
+        }
         val selected = answer.select(moment.kind, version - moment.version)
         if (selected.isEmpty()) log(if (answer.messages.isEmpty()) "角色保持沉默" else "已跳过失效的切歌评价")
         selected.forEachIndexed { index, text ->
             if (index > 0) delay(p.gapMs.toLong())
             if (!alive() || selected != answer.select(moment.kind, version - moment.version)) return
-            if (!session.sendReply(text, owner, room) { alive() && selected == answer.select(moment.kind, version - moment.version) }) return
+            if (!session.sendReply(text, owner, state.room ?: return) { alive() && selected == answer.select(moment.kind, version - moment.version) }) return
         }
         answer.wake?.let { schedule(it) }
     }

@@ -346,11 +346,17 @@ private fun ColumnScope.RoomView(s: ListenState, room: Room, owner: Binding, ses
 
 @Composable
 private fun Diagnostics(s: ListenState, session: ListenSession) {
+    val request by session.brain.lastRequest.collectAsStateWithLifecycle()
+    var preview by remember { mutableStateOf(false) }
     val stats by session.brain.stats.collectAsStateWithLifecycle()
     Text("本次模型请求 ${stats.requests} 次 · 用量 ${stats.tokens ?: "未报告"}")
     val context = LocalContext.current
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(s.status, style = MaterialTheme.typography.titleMedium)
+        request?.let { req ->
+            TextButton({ preview = !preview }) { Text(if (preview) "收起请求" else "查看最近一次弹幕请求") }
+            if (preview) Text(remember(req) { req.preview() }, style = MaterialTheme.typography.bodySmall)
+        }
         s.playback?.let { Text("歌曲 ID ${it.song.ifBlank { "不可用" }} · 更新于 ${clock(it.updated)}") }
         Row {
             TextButton(onClick = {
