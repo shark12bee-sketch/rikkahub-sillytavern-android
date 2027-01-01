@@ -11,6 +11,8 @@ internal const val TOOL_DESC = "用户明确邀请你一起听歌时，创建一
 
 @Serializable
 internal data class ListenPlan(
+    val exit: ExitPlan = ExitPlan(),
+    val storyPreset: String = "", val storyModes: Set<String> = emptySet(), val storyBooks: Set<String>? = null,
     val ai: Boolean = false, val model: String = "", val summaryModel: String = "",
     val system: String = DEFAULT_ROOM, val style: String = "简短口语，不必每次提到歌曲。",
     val card: Set<String> = setOf("描述","性格","背景"), val extra: String = "",

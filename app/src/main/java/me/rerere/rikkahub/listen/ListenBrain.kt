@@ -39,6 +39,8 @@ internal class ListenBrain(
     private val providers by inject<ProviderManager>()
     private val memories by inject<MemoryRepository>()
     val settings get() = store.settingsFlow
+    val visits = MutableStateFlow<List<Visit>>(emptyList())
+    private val processing = mutableSetOf<String>()
     private val archive = ListenArchive(app.noBackupFilesDir)
     private var timeline: Timeline? = null
     private val io = Mutex()
@@ -62,12 +64,55 @@ internal class ListenBrain(
             catch (_: Exception) { log("一起听本地记录保存失败") }
         }
     }
-    init { enqueue { recover() } }
+    private val ready = scope.async { storage { recover(); visits.value = all() } }
+    suspend fun experience(key: ListenKey, path: List<String>, once: String? = null): String {
+        ready.await()
+        return visits.value.experience(key,path,once)
+    }
+    fun updateVisit(v: Visit) {
+        visits.value = listOf(v) + visits.value.filterNot { it.id == v.id }
+        enqueue { saveVisit(v) }
+    }
+    fun summarizeVisit(v: Visit, p: ListenPlan, automatic: Boolean = false) {
+        if (v.ended == null || !processing.add(v.id)) return
+        val key = ListenKey(v.chat, v.role)
+        val exit = p.exit
+        updateVisit(v.copy(state = "总结中"))
+        scope.launch {
+            try {
+                val c = conversation(key)
+                guard(c.assistantId.toString() == key.role && c.id.toString() == key.chat, "对话不可用")
+                val settings = store.awaitLoaded()
+                val model = p.copy(summaryModel = exit.model).modelFor(settings,c,true)
+                val system = UIMessage.system(exit.system + "\n角色：" + settings.getAssistantOf(c).name + "\n" + exit.extra)
+                val summary = summarizeParts(v.material()) { input ->
+                    val req = RoomRequest(model,listOf(system,UIMessage.user(input)),exit.limit)
+                    val result = cleanSummary(complete(c,req,false,valid = { true }) {})
+                    guard(result.isNotBlank(),"离房摘要为空")
+                    result
+                }
+                val done = v.copy(memory = summary, enabled = if (v.memory.isEmpty()) exit.inject else v.enabled, state = "已总结")
+                updateVisit(done)
+                if (automatic && exit.mode == "自动总结并回复" && !v.replied &&
+                    chat.resumeListeningStory(c.id,key.role,v.path,v.id,exit.trigger)) {
+                    updateVisit(done.copy(replied = true, state = "已请求剧情回复"))
+                }
+            } catch (e: Exception) {
+                updateVisit(v.copy(state = "总结失败：" + summaryFailure(e,true)))
+            } finally { processing.remove(v.id) }
+        }
+    }
     private suspend fun preference(role: String) = storage { profile(role).tool }
     private suspend fun load(key: ListenKey, c: Conversation): ListenRecord {
         guard(c.id.toString() == key.chat && c.assistantId.toString() == key.role, "角色或对话已切换")
         val path = c.branch()
-        val result = storage { load(key, path, profile(key.role).plan) }
+        ready.await()
+        val result = storage {
+            val record = load(key, path, profile(key.role).plan)
+            val legacy = visit("legacy-${key.chat}-${key.role}")
+            if (legacy != null && visits.value.none { it.id == legacy.id }) visits.value += legacy
+            record
+        }
         cache.clear()
         cache[key] = result
         return result
@@ -250,7 +295,13 @@ internal class ListenBrain(
             val a = s.getAssistantOf(c)
             val memory = if (record.plan.memory && a.enableMemory && !a.useGlobalMemory)
                 memories.getFiles(a.memoryId).joinToString("\n") { it.content } else ""
-            assembleRoom(s, c, record, moment, extra, memory)
+            val previous = if (moment != null && record.plan.exit.carry) {
+                val key = ListenKey(c.id.toString(), c.assistantId.toString())
+                val branch = c.branch()
+                visits.value.filter { it.belongs(key, branch) && it.memory.isNotBlank() }
+                    .maxByOrNull { it.ended ?: 0L }?.memory.orEmpty()
+            } else ""
+            assembleRoom(s, c, record, moment, extra, listOf(memory,previous).filter { it.isNotBlank() }.joinToString("\n"))
         }
     }
 
@@ -328,7 +379,14 @@ internal class ListenBrain(
         lastRequest.value = null
         state.value = null
         val ended = t?.finish(reason, SystemClock.elapsedRealtime(), System.currentTimeMillis()) ?: return
-        enqueue { saveVisit(ended) }
+        val key = ListenKey(ended.chat,ended.role)
+        val plan = cache[key]?.plan
+        val frozen = if (matches(key, ListenRecord(path = ended.path))) ended.copy(path = conversation(key).branch()) else ended
+        updateVisit(frozen)
+        if (plan != null && plan.exit.mode != "仅保存记录") scope.launch {
+            io.withLock { }
+            summarizeVisit(frozen, plan, true)
+        }
     }
     fun accept(signal: ListenSignal, message: Bubble? = null) { active?.accept(signal, message) }
 }

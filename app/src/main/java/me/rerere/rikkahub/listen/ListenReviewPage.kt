@@ -298,7 +298,7 @@ internal fun ColumnScope.ReviewContent(
                 }
                 RoleEditor(p, models) { p = it }
             }
-            PlanEditor(p, s) { p = it }
+            PlanEditor(p, s, models) { p = it }
             GroupTitle("网易云账号")
             Group {
                 Section("账号与邀请", HugeIcons.UserCircle, state.account?.name ?: "未登录", first = true) {
@@ -393,6 +393,27 @@ internal fun ColumnScope.ReviewContent(
                 }
             }
         }
+        val visits by brain.visits.collectAsStateWithLifecycle()
+        val ended = visits.filter { it.ended != null && it.belongs(r.key, path) }
+        if (ended.isNotEmpty()) Group {
+            Section("离房经历", first = true) {
+                ended.forEach { v ->
+                    androidx.compose.runtime.key(v.id) {
+                        Section("${java.util.Date(v.started)} · ${v.state}") {
+                            Caption("${v.tracks.size} 首 · ${v.lines.size} 条气泡")
+                            if (v.state != "总结中") {
+                                var draftMemory by remember(v.memory) { mutableStateOf(v.memory) }
+                                Field("经历摘要", draftMemory) { draftMemory = it }
+                                Toggle("注入主对话", v.enabled) { brain.updateVisit(v.copy(enabled = it)) }
+                                Action("保存经历") { brain.updateVisit(v.copy(memory = draftMemory.trim(), state = "已编辑")) }
+                                Action("重新总结") { brain.summarizeVisit(v, plan) }
+                                Action("删除摘要") { brain.updateVisit(v.copy(memory = "", enabled = false, state = "仅记录")) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         GroupTitle("请求预览", "不调用模型")
         Group {
             Section("总结请求", first = true, open = preview == true,
@@ -442,7 +463,7 @@ private fun RoleEditor(p: ListenPlan, models: Map<String, String>, set: (ListenP
 }
 
 @Composable
-private fun PlanEditor(p: ListenPlan, s: Settings, set: (ListenPlan) -> Unit) {
+private fun PlanEditor(p: ListenPlan, s: Settings, models: Map<String, String>, set: (ListenPlan) -> Unit) {
     GroupTitle("上下文")
     Group {
         Section("预设与模式注入", HugeIcons.Layers01, first = true) {
@@ -496,7 +517,16 @@ private fun PlanEditor(p: ListenPlan, s: Settings, set: (ListenPlan) -> Unit) {
             Toggle("沿用上次摘要", p.reuse) { set(p.copy(reuse = it)) }
             Toggle("角色卡", p.summaryCard) { set(p.copy(summaryCard = it)) }
             Toggle("用户设定", p.summaryPersona) { set(p.copy(summaryPersona = it)) }
-            Toggle("所选世界书", p.summaryWorld) { set(p.copy(summaryWorld = it)) }
+            Pick("总结预设", p.storyPreset, mapOf("" to "无") + s.huadengSettings.tavernPresets.keys.associateWith { it }) { set(p.copy(storyPreset = it)) }
+            s.modeInjections.forEach { mode ->
+                val id = mode.id.toString()
+                Toggle("总结注入 · ${mode.name}", id in p.storyModes) { set(p.copy(storyModes = p.storyModes.with(id, it))) }
+            }
+            val books = p.storyBooks ?: if (p.summaryWorld) p.books else emptySet()
+            s.lorebooks.forEach { book ->
+                val id = book.id.toString()
+                Toggle("总结世界书 · ${book.name}", id in books) { set(p.copy(storyBooks = books.with(id, it))) }
+            }
             Toggle("已有滚动摘要", p.rolling) { set(p.copy(rolling = it)) }
             Toggle("清理思考标签和代码块", p.clean) { set(p.copy(clean = it)) }
         }
@@ -529,6 +559,18 @@ private fun PlanEditor(p: ListenPlan, s: Settings, set: (ListenPlan) -> Unit) {
             NumberField("连续消息合并（毫秒）", p.delayMs, 100..15000) { set(p.copy(delayMs = it)) }
             NumberField("气泡间隔（毫秒）", p.gapMs, 500..30000) { set(p.copy(gapMs = it)) }
             Toggle("允许保持沉默", p.silent) { set(p.copy(silent = it)) }
+        }
+        Section("结束后处理") {
+            val x = p.exit
+            fun change(next: ExitPlan) = set(p.copy(exit = next))
+            Pick("结束时", x.mode, choices("自动总结并回复","自动总结，等待消息","仅保存记录")) { change(x.copy(mode = it)) }
+            Pick("离房模型", x.model, models) { change(x.copy(model = it)) }
+            Field("离房总结提示词", x.system) { change(x.copy(system = it)) }
+            Field("附加要求", x.extra) { change(x.copy(extra = it)) }
+            NumberField("最大输出 Token", x.limit, 64..8192) { change(x.copy(limit = it)) }
+            Field("主动回复提示词", x.trigger) { change(x.copy(trigger = it)) }
+            Toggle("将摘要注入主对话", x.inject) { change(x.copy(inject = it)) }
+            Toggle("下次一起听携带最近的离房摘要", x.carry) { change(x.copy(carry = it)) }
         }
     }
 }

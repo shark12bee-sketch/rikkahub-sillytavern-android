@@ -92,12 +92,14 @@ internal fun assembleRoom(
         "继承" -> settings.personas.firstOrNull { it.enabled && it.id == settings.activePersonaId }?.description.orEmpty()
         else -> ""
     }
-    val modes = settings.modeInjections.filter { !summary && it.id.toString() in p.modes }.map { it.copy(enabled = true) }
-    val books = settings.lorebooks.filter { it.id.toString() in p.books && (!summary || p.summaryWorld) }.map { book ->
+    val modes = settings.modeInjections.filter { it.id.toString() in (if (summary) p.storyModes else p.modes) }.map { it.copy(enabled = true) }
+    val selectedBooks = if (!summary) p.books else p.storyBooks ?: if (p.summaryWorld) p.books else emptySet()
+    val books = settings.lorebooks.filter { it.id.toString() in selectedBooks }.map { book ->
         book.copy(enabled = true, entries = book.entries.filterNot { "${book.id}/${it.id}" in p.excluded })
     }.toMutableList()
-    if (!summary && p.preset.isNotEmpty()) {
-        val raw = settings.huadengSettings.tavernPresets[p.preset] ?: throw ListenError("所选预设已移除")
+    val preset = if (summary) p.storyPreset else p.preset
+    if (preset.isNotEmpty()) {
+        val raw = settings.huadengSettings.tavernPresets[preset] ?: throw ListenError("所选预设已移除")
         val text = (raw as? JsonPrimitive)?.content ?: raw.toString()
         books += LorebookSerializer.importOrderedBook(text)?.copy(enabled = true)
             ?: throw ListenError("预设不能按酒馆提示词顺序解析，请更换")

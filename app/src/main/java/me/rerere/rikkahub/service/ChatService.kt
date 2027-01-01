@@ -1441,10 +1441,28 @@ class ChatService(
 
     // ---- 处理消息补全 ----
 
+    internal fun resumeListeningStory(id: Uuid, role: String, path: List<String>, visit: String, trigger: String): Boolean {
+        val session = sessionManager.getOrCreate(id)
+        fun valid() = session.state.value.let { c ->
+            c.assistantId.toString() == role && c.currentMessages.map { it.id.toString() } == path
+        }
+        if (!valid() || session.getJob()?.isActive == true) return false
+        val job = appScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                if (valid()) handleMessageComplete(id, listenOnce = visit, listenTrigger = trigger, expectedPath = path)
+            } catch (e: Exception) {
+                if (e !is kotlinx.coroutines.CancellationException) addError(e,id,title = "一起听剧情回复失败")
+            }
+        }
+        session.setJob(job, cancelPrevious = false)
+        return job.start()
+    }
+
     private suspend fun handleMessageComplete(
         conversationId: Uuid,
         messageRange: ClosedRange<Int>? = null,
         generationType: GenerationType = GenerationType.NORMAL,
+        listenOnce: String? = null, listenTrigger: String = "", expectedPath: List<String>? = null,
     ) {
         val settings = settingsStore.awaitLoaded()
         val initialConversation = getConversationFlow(conversationId).value
@@ -1542,6 +1560,12 @@ class ChatService(
                 }
             } else null
 
+            val listenPath = generationMessages.map { it.id.toString() }
+            if (expectedPath != null && expectedPath != listenPath) return
+            val listenMemory = KoinJavaComponent.get<me.rerere.rikkahub.listen.ListenSession>(
+                me.rerere.rikkahub.listen.ListenSession::class.java).brain.experience(
+                me.rerere.rikkahub.listen.ListenKey(conversationId.toString(), conversation.assistantId.toString()), listenPath, listenOnce)
+            if (listenOnce != null && listenMemory.isBlank()) return
             generationLoop.generateText(
                 conversationId = conversationId,
                 settings = settings,
@@ -1549,6 +1573,7 @@ class ChatService(
                 generationType = generationType,
                 processingStatus = session.processingStatus,
                 messages = generationMessages,
+                listenMemory = listOf(listenMemory, listenTrigger).filter { it.isNotBlank() }.joinToString("\n"),
                 assistant = assistant,
                 maxSteps = assistant.totalStepsLimit,
                 conversationSystemPrompt = conversation.customSystemPrompt,
