@@ -27,7 +27,7 @@ internal data class ListenKey(val chat: String, val role: String)
 internal data class Review(
     val key: ListenKey, val record: ListenRecord, val title: String, val role: String,
     val tool: ToolPreference, val busy: Boolean = false, val status: String = "",
-    val preview: String = "", val pending: Boolean = false,
+    val failure: String? = null, val pending: Boolean = false,
 )
 internal data class RoomStats(val requests: Int = 0, val tokens: Int? = null)
 
@@ -123,7 +123,7 @@ internal class ListenBrain(
     fun save(r: Review, summaryEdited: Boolean = false) {
         if (state.value?.key != r.key || r.busy || !matches(r.key, r.record)) return
         val record = if (summaryEdited) r.record.copy(summaryPath = conversation(r.key).branch()) else r.record
-        state.value = r.copy(record = record, preview = "", status = "已保存")
+        state.value = r.copy(record = record, failure = null, status = "已保存")
         persist(r.key, record, r.tool)
     }
 
@@ -183,45 +183,59 @@ internal class ListenBrain(
                 guard(matches(key, record), "分支已变化，请重新准备")
                 if (record.plan.reuse && record.summary.isNotBlank()) {
                     state.value = r.copy(busy = false, status = "沿用上次摘要，等待检阅")
-                } else prepare(r, cutoff, true, "", mark)
+                } else summarize(r, cutoff, "", mark)
             } catch (e: Exception) { ensureActive(); preparationError(key, e) }
         }
         return "已创建一起听准备任务，回复结束后整理剧情。尚未监听或入房，请用户打开＋菜单的一起听检阅并确认。"
     }
 
-    fun generate(r: Review, summary: Boolean, extra: String = "", previewSummary: Boolean = false) {
+    fun generate(r: Review, extra: String) {
         if (r.busy || state.value != r || !matches(r.key, r.record)) return
         val snapshot = conversation(r.key)
         val mark = ++ticket
-        state.value = r.copy(busy = true, status = if (summary) "正在整理剧情" else "正在组装预览", preview = "")
+        state.value = r.copy(busy = true, status = "正在整理剧情", failure = null)
         preparing = scope.launch {
-            try { prepare(r, snapshot, summary, extra, mark, previewSummary) }
+            try { summarize(r, snapshot, extra, mark) }
             catch (e: Exception) { ensureActive(); preparationError(r.key, e) }
         }
     }
+
     private fun preparationError(key: ListenKey, e: Exception) {
-        val reason = (e as? ListenError)?.reason ?: "准备失败，请检查模型或设置"
+        val reason = summaryFailure(e)
         log(reason)
-        state.value?.takeIf { it.key == key }?.let { state.value = it.copy(status = reason, busy = false) }
+        state.value?.takeIf { it.key == key }?.let {
+            state.value = it.copy(status = "", failure = reason, busy = false)
+        }
     }
-    private suspend fun prepare(r: Review, c: Conversation, summary: Boolean, extra: String, mark: Int, previewSummary: Boolean = false) {
-        guard(c.branch().extendsPath(r.record.path), "分支已变化，请重新打开")
-        val moment = if (summary || previewSummary) null else Moment(Trigger.Join, null, emptyList())
-        val rec = r.record.copy(path = c.branch())
+
+    // A preview is a read-only snapshot. It never enters the generation queue or saves drafts.
+    suspend fun preview(r: Review, c: Conversation, summary: Boolean, extra: String): String {
+        guard(matches(r.key, r.record), "分支已变化，请重新打开")
         val account = session.state.value
-        val req = request(c, rec.copy(history = rec.history.filter {
+        val rec = r.record.copy(history = r.record.history.filter {
             it.uid == account.account?.uid && it.peer == account.peer
-        }), moment, extra)
-        val output = if (summary) {
-            val text = complete(c, req, false, valid = { matches(r.key, rec) }) {}
-            val cleaned = cleanStory(text)
-            guard(cleaned.isNotBlank(), "没有可用摘要")
-            rec.copy(summary = cleaned, summaryPath = c.branch())
-        } else rec
+        })
+        val req = request(c, rec, if (summary) null else Moment(Trigger.Join, null, emptyList()), extra)
+        return withContext(Dispatchers.Default) { req.preview() }
+    }
+
+    private suspend fun summarize(r: Review, c: Conversation, extra: String, mark: Int) {
+        guard(c.branch().extendsPath(r.record.path), "分支已变化，请重新打开")
+        val rec = r.record.copy(path = c.branch())
+        val req = request(c, rec, null, extra)
+        val text = try {
+            complete(c, req, false, valid = { matches(r.key, rec) }) {}
+        } catch (e: Exception) {
+            currentCoroutineContext().ensureActive()
+            throw ListenError(summaryFailure(e, modelStage = true))
+        }
+        val cleaned = cleanStory(text)
+        guard(cleaned.isNotBlank(), if (text.isBlank()) "模型未返回正文，请检查模型和输出上限"
+            else "清理后摘要为空，请让模型直接输出纯文字")
         if (mark != ticket) return
         guard(matches(r.key, rec), "分支已变化，结果未采用")
-        state.value = r.copy(record = output, busy = false, status = if (summary) "摘要已更新，等待检阅" else "请求预览",
-            preview = if (summary) "" else req.preview())
+        val output = rec.copy(summary = cleaned, summaryPath = c.branch())
+        state.value = r.copy(record = output, busy = false, status = "摘要已更新，等待检阅", failure = null)
         persist(r.key, output)
     }
 

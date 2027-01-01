@@ -52,3 +52,6 @@ internal fun List<Bubble>.received(next: Bubble, self: String): List<Bubble> {
     }
     return (filterIndexed { i, _ -> i != local } + next).sortedBy { it.time }.takeLast(200)
 }
+
+internal fun String.validPeer(self: String?) =
+    self != null && this != self && !startsWith('0') && all { it in '0'..'9' } && (toLongOrNull() ?: 0) > 0

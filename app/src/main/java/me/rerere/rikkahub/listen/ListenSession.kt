@@ -154,36 +154,29 @@ internal class ListenSession(private val app: Context) {
         }
     }
 
-    fun setPeer(value: String) {
-        if (s.binding != null || s.busy || s.peer == value || value.length > 20 || !value.all { it in '0'..'9' }) return
-        val disarm = s.autoAccept
-        s = s.copy(peer = value, autoAccept = false)
-        if (disarm) autoAccept(false)
-    }
-
-    fun autoAccept(enable: Boolean) {
+    fun saveInvitation(peer: String, enable: Boolean) {
         val client = api ?: return
         val uid = s.account?.uid ?: return
-        if (s.busy || s.binding != null || (enable && (s.peer == uid || (s.peer.toLongOrNull() ?: 0) <= 0))) return
+        if (s.binding != null || s.busy || ((enable || peer.isNotEmpty()) && !peer.validPeer(uid))) return
         accountScope.launch {
             s = s.copy(busy = true)
             try {
-                persist(client, enable)
-                s = s.copy(autoAccept = enable)
-            } catch (_: Exception) { log("自动接受设置保存失败") }
-            finally { s = s.copy(busy = false) }
+                persist(client, enable, peer)
+                s = s.copy(peer = peer, autoAccept = enable)
+            } catch (_: Exception) {
+                status("邀请设置保存失败，请重新设置主账号")
+            } finally { s = s.copy(busy = false) }
         }
     }
 
-    private suspend fun persist(client: MusicApi, auto: Boolean = s.autoAccept) {
-        val peer = s.peer
+    private suspend fun persist(client: MusicApi, auto: Boolean = s.autoAccept, peer: String = s.peer) {
         val recent = handled.toList().takeLast(30).joinToString(",")
         withContext(Dispatchers.IO) { store.save(client, peer, auto, recent) }
     }
 
     fun start(conversation: String, assistant: String) {
         val self = s.account ?: return
-        if (s.busy || s.binding != null || s.peer == self.uid || (s.peer.toLongOrNull() ?: 0) <= 0) return
+        if (s.busy || s.binding != null || !s.peer.validPeer(self.uid)) return
         if (!brain.consume(ListenKey(conversation, assistant))) { log("请先检阅一起听设置"); return }
         s = s.copy(binding = Binding(conversation, assistant, self.uid, s.peer), bubbles = emptyList())
         status("正在启动监听")

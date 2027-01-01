@@ -38,3 +38,30 @@ jobs:
           name: huadeng-listen-ai-debug
           path: trial-apk/
           if-no-files-found: error
+
+      - name: Enable KVM for listening review UI
+        if: contains(github.event.head_commit.message, '[listen-ui]')
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Exercise listening review and capture fixture screens
+        if: contains(github.event.head_commit.message, '[listen-ui]')
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_2
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+          script: |
+            ./gradlew :app:connectedDebugAndroidTest -Pandroid.injected.androidTest.leaveApksInstalledAfterRun=true -Pandroid.testInstrumentationRunnerArguments.class=me.rerere.rikkahub.listen.ListenReviewUiTest -x :web:buildWebUi
+            adb pull /sdcard/Android/data/me.rerere.rikkahub.huadeng.debug/files/listen-review listen-review
+      - uses: actions/upload-artifact@v4
+        if: always() && contains(github.event.head_commit.message, '[listen-ui]')
+        with:
+          name: listen-review-screens
+          path: |
+            listen-review/
+            app/build/outputs/androidTest-results/connected/**/*.xml

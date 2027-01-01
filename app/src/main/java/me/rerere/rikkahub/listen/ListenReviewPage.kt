@@ -13,17 +13,172 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import me.rerere.rikkahub.data.datastore.Settings
 
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import coil3.compose.AsyncImage
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.*
+import me.rerere.rikkahub.data.model.Conversation
+
+private val Ocean = Color(0xff00679a)
+private val panelColor: Color
+    @Composable get() = if (MaterialTheme.colorScheme.surface.luminance() > .5f) Color.White
+        else MaterialTheme.colorScheme.surfaceContainerHigh
+
 @Composable
-private fun Section(name: String, body: @Composable () -> Unit) {
-    var show by remember { mutableStateOf(false) }
-    HorizontalDivider()
-    TextButton({ show = !show }, Modifier.fillMaxWidth()) {
-        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-        Text(if (show) "收起" else "展开")
+private fun GroupTitle(name: String, hint: String = "") {
+    Row(Modifier.fillMaxWidth().padding(start = 5.dp, top = 6.dp, end = 5.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (hint.isNotEmpty()) Text(hint, style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
-    if (show) body()
 }
 
+@Composable
+private fun Group(body: @Composable ColumnScope.() -> Unit) {
+    Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp), color = panelColor) {
+        Column(content = body)
+    }
+}
+
+@Composable
+private fun Section(
+    name: String, icon: ImageVector = HugeIcons.File01, note: String = "", first: Boolean = false,
+    open: Boolean? = null, toggle: (() -> Unit)? = null, body: @Composable () -> Unit,
+) {
+    var local by remember { mutableStateOf(false) }
+    val expanded = open ?: local
+    if (!first) HorizontalDivider(Modifier.padding(horizontal = 12.dp),
+        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
+    Row(Modifier.fillMaxWidth().semantics { stateDescription = if (expanded) "已展开" else "已收起" }
+        .clickable(role = Role.Button, onClickLabel = if (expanded) "收起" else "展开") {
+            if (toggle != null) toggle() else local = !local
+        }.heightIn(min = 54.dp).padding(horizontal = 16.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+        Icon(icon, null, Modifier.size(21.dp))
+        Column(Modifier.weight(1f)) {
+            Text(name, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Medium)
+            if (note.isNotEmpty()) Caption(note)
+        }
+        val ink = MaterialTheme.colorScheme.onSurface
+        Canvas(Modifier.size(16.dp)) {
+            drawLine(ink, center.copy(x = 0f), center.copy(x = size.width), 1.6.dp.toPx())
+            if (!expanded) drawLine(ink, center.copy(y = 0f), center.copy(y = size.height), 1.6.dp.toPx())
+        }
+    }
+    if (expanded) Column(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, bottom = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) { body() }
+}
+
+@Composable
+private fun Caption(value: String) {
+    Text(value, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
+@Composable
+private fun Action(label: String, modifier: Modifier = Modifier, icon: ImageVector? = null,
+    enabled: Boolean = true, accent: Boolean = false, click: () -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    FilledTonalButton(click, modifier, enabled = enabled, shape = RoundedCornerShape(10.dp),
+        colors = ButtonDefaults.filledTonalButtonColors(
+            containerColor = if (accent) lerp(panelColor, Ocean, .16f) else colors.surfaceContainerHighest,
+            contentColor = if (accent && panelColor.luminance() > .5f) Ocean else colors.onSurface),
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp)) {
+        if (icon != null && androidx.compose.ui.platform.LocalDensity.current.fontScale <= 1.15f) {
+            Icon(icon, null, Modifier.size(16.dp))
+            Spacer(Modifier.width(4.dp))
+        }
+        Text(label, style = MaterialTheme.typography.labelLarge)
+    }
+}
+
+@Composable
+private fun Primary(label: String, modifier: Modifier, enabled: Boolean, click: () -> Unit) {
+    Button(click, modifier.heightIn(min = 48.dp), enabled = enabled, shape = RoundedCornerShape(14.dp),
+        colors = ButtonDefaults.buttonColors(containerColor = Ocean, contentColor = Color.White)) {
+        Text(label, style = MaterialTheme.typography.titleMedium)
+    }
+}
+
+@Composable
+private fun PairHeader(r: Review, state: ListenState) {
+    Surface(shape = RoundedCornerShape(16.dp), color = lerp(panelColor, Color(0xff519fd3), .23f)) {
+        Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+            Box(Modifier.size(86.dp, 66.dp)) {
+                Canvas(Modifier.size(62.dp).align(Alignment.CenterEnd)) {
+                    drawCircle(Color(0xff202731))
+                    repeat(4) { drawCircle(Color(0xff434952), (18 + 3 * it).dp.toPx(), style = Stroke(1.dp.toPx())) }
+                }
+                Box(Modifier.size(66.dp).clip(RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
+                    Surface(Modifier.fillMaxSize(), color = Ocean) {}
+                    Icon(HugeIcons.MusicNote03, null, Modifier.size(32.dp), tint = Color.White)
+                    val avatar = state.account?.avatar.orEmpty()
+                    if (avatar.startsWith("https://")) AsyncImage(avatar, null, Modifier.fillMaxSize(),
+                        contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+                }
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text("和${r.role.ifBlank { "当前角色" }}一起听", style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                if (r.title.isNotBlank()) Text(r.title, style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Caption(when {
+                    state.account == null -> "请在设置中登录"
+                    state.peer.isBlank() -> "请在设置中填写主账号 UID"
+                    else -> "主账号  ***${state.peer.takeLast(4)}  ·  " + if (state.autoAccept) "自动接受邀请" else "手动确认邀请"
+                })
+            }
+        }
+    }
+}
+
+@Composable
+private fun RequestPreview(previewRequest: suspend (Review, Boolean, String) -> String, r: Review, chat: Conversation, summary: Boolean,
+    extra: String, model: String, range: String) {
+    val result by produceState<String?>(null, r, chat, extra) {
+        value = null
+        delay(250)
+        value = try { previewRequest(r, summary, extra) }
+        catch (e: CancellationException) { throw e }
+        catch (e: Exception) { summaryFailure(e) }
+    }
+    Surface(color = MaterialTheme.colorScheme.surfaceContainer, shape = RoundedCornerShape(10.dp)) {
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Caption(model)
+            Caption(range)
+            HorizontalDivider()
+            // Keep large histories scrollable without measuring them as one Text layout.
+            val text = result
+            if (text == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+            else {
+                val parts = remember(text) { text.chunked(2048) }
+                SelectionContainer {
+                    androidx.compose.foundation.lazy.LazyColumn(Modifier.fillMaxWidth().heightIn(max = 320.dp)) {
+                        items(parts.size) { Text(parts[it], style = MaterialTheme.typography.bodySmall) }
+                    }
+                }
+            }
+        }
+    }
+}
 @Composable
 private fun Field(name: String, value: String, change: (String) -> Unit) {
     OutlinedTextField(value, change, Modifier.fillMaxWidth(), label = { Text(name) }, maxLines = 9)
@@ -67,18 +222,31 @@ private fun Set<String>.with(id: String, checked: Boolean) = if (checked) this +
 
 @Composable
 internal fun ColumnScope.Preparation(
-    brain: ListenBrain, r: Review, state: ListenState, configurePage: Boolean,
-    configure: () -> Unit, back: () -> Unit, cancel: () -> Unit, start: () -> Unit,
+    session: ListenSession, r: Review, state: ListenState, configurePage: Boolean,
+    back: () -> Unit, cancel: () -> Unit, start: () -> Unit,
 ) {
+    val brain = session.brain
     val s by brain.settings.collectAsStateWithLifecycle()
     val chat by remember(r.key) { brain.watch(r.key) }.collectAsStateWithLifecycle()
-    val path = remember(chat) { chat.branch() }
-    val rec = r.record
-    if (!path.extendsPath(rec.path) || chat.assistantId.toString() != r.key.role) {
+    if (!remember(chat, r.record.path) { chat.branch().extendsPath(r.record.path) } || chat.assistantId.toString() != r.key.role) {
         Text("对话分支或角色已变更，需重新检阅。")
-        TextButton({ brain.open(r.key, true) }) { Text("重新载入") }
+        Action("重新载入") { brain.open(r.key, true) }
         return
     }
+    ReviewContent(session, r, state, configurePage, s, chat, back, cancel, start) { draft, summary, extra ->
+        brain.preview(draft, chat, summary, extra)
+    }
+}
+
+@Composable
+internal fun ColumnScope.ReviewContent(
+    session: ListenSession, r: Review, state: ListenState, configurePage: Boolean,
+    s: Settings, chat: Conversation, back: () -> Unit, cancel: () -> Unit, start: () -> Unit,
+    previewRequest: suspend (Review, Boolean, String) -> String,
+) {
+    val brain = session.brain
+    val rec = r.record
+    val path = remember(chat) { chat.branch() }
     val models = remember(s.providers) {
         buildMap {
             put("", "跟随当前对话")
@@ -87,83 +255,160 @@ internal fun ColumnScope.Preparation(
             } }
         }
     }
+    val plan = rec.plan
     var summary by remember(r.key, rec.summary) { mutableStateOf(rec.summary) }
+    var saved by remember(r.key) { mutableStateOf(rec.summary) }
     var extra by remember(r.key) { mutableStateOf("") }
-    var p by remember(r.key, rec.plan) { mutableStateOf(rec.plan) }
-    var tool by remember(r.key, r.tool) { mutableStateOf(r.tool) }
-    val valid = p.maxSeconds >= p.minSeconds && (p.summaryRange != "自定义楼层" || p.to >= p.from) &&
-        (p.regex != "自定义" || listOf(p.strip, p.outputStrip).all { runCatching { Regex(it) }.isSuccess })
-    fun save(): Review {
-        brain.save(r.copy(record = rec.copy(summary = summary, plan = p), tool = tool), summary != rec.summary)
-        return brain.review.value ?: r
-    }
+    val scroll = rememberScrollState()
     if (configurePage) {
-        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(r.role + " · " + r.title, style = MaterialTheme.typography.titleMedium)
-            Toggle("允许 AI 自动回复主账号气泡", p.ai) { p = p.copy(ai = it) }
-            Text("开启后，所选内容和气泡将发送给指定模型，校验通过的回复会直接发到房间。", style = MaterialTheme.typography.bodySmall)
-            Section("角色工具 · 对此助手的所有对话生效") {
-                Toggle("允许角色创建准备任务", tool.enabled) { tool = tool.copy(enabled = it) }
-                Field("工具说明和调用条件", tool.description) { tool = tool.copy(description = it) }
-                Text("调用后会在本轮回复结束时请求总结模型，开始监听仍需手动确认。")
+        var p by remember(r.key) { mutableStateOf(plan) }
+        var tool by remember(r.key) { mutableStateOf(r.tool) }
+        var peer by remember(state.account?.uid) { mutableStateOf(state.peer) }
+        var auto by remember(state.account?.uid) { mutableStateOf(state.autoAccept) }
+        val validPeer = peer.validPeer(state.account?.uid)
+        val valid = p.maxSeconds >= p.minSeconds && (p.summaryRange != "自定义楼层" || p.to >= p.from) &&
+            (p.regex != "自定义" || listOf(p.strip, p.outputStrip).all { runCatching { Regex(it) }.isSuccess })
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            GroupTitle("角色与模型")
+            Group {
+                Section("角色工具", HugeIcons.Tools, "对${r.role.ifBlank { "当前助手" }}的所有对话生效", first = true) {
+                    Toggle("允许角色创建准备任务", tool.enabled) { tool = tool.copy(enabled = it) }
+                    Field("工具说明和调用条件", tool.description) { tool = tool.copy(description = it) }
+                    Caption("调用后会在本轮回复结束时请求总结模型，开始监听仍需手动确认。")
+                }
+                RoleEditor(p, models) { p = it }
             }
-            PlanEditor(p, s, models) { p = it }
-        }
-        if (!valid) Text("请检查时间区间、楼层和正则表达式。", color = MaterialTheme.colorScheme.error)
-        Button({ save(); back() }, Modifier.fillMaxWidth(), enabled = valid && !r.busy) { Text("保存设置") }
-        return
-    }
-    // Returning without saving discards settings drafts.
-    LaunchedEffect(rec.plan, r.tool) { p = rec.plan; tool = r.tool }
-    val ready = state.account != null && state.peer.toLongOrNull()?.let { it > 0 } == true &&
-        state.peer != state.account.uid && !state.peer.startsWith("0") && !state.busy
-    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(r.role + " · " + r.title, style = MaterialTheme.typography.titleMedium)
-        val currentModel = runCatching { ListenPlan().modelFor(s, chat, false) }.getOrNull()
-        val currentLabel = currentModel?.let { it.displayName.ifBlank { it.modelId } } ?: "模型不可用"
-        fun modelLabel(id: String) = if (id.isBlank()) currentLabel else models[id] ?: "模型已移除"
-        Text("弹幕 · " + if (rec.plan.ai) modelLabel(rec.plan.model) else "仅手动发送")
-        Text("总结 · ${modelLabel(rec.plan.summaryModel)} · ${rec.plan.summaryRange}")
-        Text("主对话 · ${rec.plan.rpMode}    世界书 ${rec.plan.books.size} 本    预设 · ${rec.plan.preset.ifBlank { "无" }}")
-        OutlinedButton(configure, Modifier.fillMaxWidth(), enabled = !r.busy) { Text("提示词与上下文 · 模型与工具") }
-        if (r.status.isNotEmpty()) Text(r.status, color = MaterialTheme.colorScheme.primary)
-        if (rec.summary.isNotBlank() && path != rec.summaryPath) Text("摘要对应第 ${rec.summaryPath.size} 条消息，对话已更新，可重新总结。")
-        if (r.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-        else {
-            Toggle("使用剧情摘要", rec.plan.useSummary) { brain.save(r.copy(record = rec.copy(plan = rec.plan.copy(useSummary = it)))) }
-            if (rec.plan.useSummary) {
-                Field("临时剧情摘要 · 留空跳过", summary) { summary = it }
-                Row {
-                    TextButton({ save() }) { Text("保存摘要") }
-                    TextButton({ summary = rec.summary }) { Text("沿用已保存摘要") }
+            PlanEditor(p, s) { p = it }
+            GroupTitle("网易云账号")
+            Group {
+                Section("账号与邀请", HugeIcons.UserCircle, state.account?.name ?: "未登录", first = true) {
+                    if (state.account != null) {
+                        OutlinedTextField(peer, { input ->
+                            if (input.length <= 20 && input.all { it in '0'..'9' } && input != peer) {
+                                peer = input
+                                auto = false
+                            }
+                        }, Modifier.fillMaxWidth(), singleLine = true, label = { Text("主账号 UID") },
+                            isError = peer.isNotEmpty() && !validPeer, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number))
+                        if (validPeer) Toggle("自动接受该账号的邀请", auto) { auto = it }
+                        else Caption("请填写有效的主账号 UID，不能与陪听账号相同。")
+                    }
+                    Caption(state.accountStatus)
+                    Login(state, session, secondary = true)
+                    if (state.account != null) Action("退出登录", enabled = !state.busy) { session.logout() }
                 }
             }
-            Section("总结附加要求与输入预览") {
-                Field("仅本次", extra) { extra = it }
-                TextButton({ brain.generate(save(), false, extra, true) }) { Text("预览总结请求") }
-            }
-            OutlinedButton({ brain.generate(save(), false) }, Modifier.fillMaxWidth()) { Text("预览入房请求 · 不调用模型") }
-            if (r.preview.isNotEmpty() && summary == rec.summary) Text(r.preview, style = MaterialTheme.typography.bodySmall)
-            if (!ready) Text("请先返回登录并填好主账号 UID。")
-            else Text("主账号 ${state.peer} · " + if (state.autoAccept) "自动接受邀请" else "手动确认邀请")
         }
+        if (!valid) Text("请检查时间区间、楼层和正则表达式。", color = MaterialTheme.colorScheme.error)
+        Primary("保存设置", Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            valid && !r.busy && !state.busy && (state.account == null || peer.isEmpty() || validPeer)) {
+            brain.save(r.copy(record = rec.copy(plan = p), tool = tool))
+            if (state.account != null && (peer != state.peer || auto != state.autoAccept))
+                session.saveInvitation(peer, auto)
+            back()
+        }
+        return
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        TextButton(cancel) { Text("取消") }
-        TextButton({ brain.generate(save(), true, extra) }, enabled = !r.busy) { Text(if (summary.isBlank()) "生成总结" else "重新总结") }
-        Button({ if (brain.approve(save())) start() }, enabled = ready && !r.busy) { Text("确认并开始监听") }
+    val ready = state.account != null && state.peer.validPeer(state.account.uid) && !state.busy
+    fun modelLabel(isSummary: Boolean) = runCatching {
+        val m = plan.modelFor(s, chat, isSummary)
+        m.displayName.ifBlank { m.modelId }
+    }.getOrDefault("模型不可用")
+    val range = when (plan.summaryRange) {
+        "最近轮次" -> "最近 ${plan.summaryRounds} 轮"
+        "自定义楼层" -> "第 ${plan.from}–${plan.to} 层"
+        else -> plan.summaryRange
+    }
+    val history = when (plan.rpMode) {
+        "最近轮次" -> "最近 ${plan.rpRounds} 轮"
+        "不携带" -> "不带主对话"
+        else -> "${plan.rpTokens} tokens"
+    }
+    var preview by remember(r.key) { mutableStateOf<Boolean?>(null) }
+    val draft = r.copy(record = rec.copy(summary = summary))
+    Column(Modifier.weight(1f).verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        PairHeader(r, state)
+        Group {
+            Column(Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("剧情摘要", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Switch(plan.useSummary, {
+                        brain.save(r.copy(record = rec.copy(plan = plan.copy(useSummary = it))))
+                    }, enabled = !r.busy)
+                }
+                if (plan.useSummary) {
+                    Caption("${modelLabel(true)}  ·  $range")
+                    if (rec.summary.isNotBlank() && path != rec.summaryPath)
+                        Caption("摘要对应第 ${rec.summaryPath.size} 条消息，对话已更新。")
+                    OutlinedTextField(summary, { summary = it }, Modifier.fillMaxWidth(), enabled = !r.busy,
+                        placeholder = { Text("填写或生成剧情摘要，留空跳过") },
+                        shape = RoundedCornerShape(10.dp), minLines = 3, maxLines = 6,
+                        textStyle = MaterialTheme.typography.bodyMedium,
+                        colors = OutlinedTextFieldDefaults.colors(unfocusedBorderColor = MaterialTheme.colorScheme.outlineVariant,
+                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow))
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Action("沿用上次", Modifier.weight(1.2f), HugeIcons.Copy01,
+                            !r.busy && saved.isNotBlank()) { summary = saved }
+                        Action("保存", Modifier.weight(.9f), HugeIcons.FloppyDisk, !r.busy) {
+                            brain.save(draft, summary != rec.summary)
+                            saved = summary
+                        }
+                        Action(if (summary.isBlank()) "生成总结" else "重新生成", Modifier.weight(1.2f),
+                            HugeIcons.Refresh, !r.busy, accent = true) {
+                            if (rec.summary.isNotBlank()) saved = rec.summary
+                            preview = null
+                            brain.generate(r, extra)
+                        }
+                    }
+                }
+                if (r.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (r.status.isNotEmpty()) Caption(r.status)
+                r.failure?.let {
+                    Surface(color = MaterialTheme.colorScheme.errorContainer, shape = RoundedCornerShape(10.dp)) {
+                        Text("总结失败\n$it", Modifier.fillMaxWidth().padding(12.dp),
+                            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onErrorContainer)
+                    }
+                }
+            }
+        }
+        GroupTitle("请求预览", "不调用模型")
+        Group {
+            Section("总结请求", first = true, open = preview == true,
+                toggle = { preview = if (preview == true) null else true }) {
+                Field("本次总结附加要求", extra) { extra = it }
+                RequestPreview(previewRequest, r, chat, true, extra, "总结模型    ${modelLabel(true)}", range)
+            }
+            Section("入房请求", open = preview == false,
+                toggle = { preview = if (preview == false) null else false }) {
+                RequestPreview(previewRequest, draft, chat, false, "", "弹幕模型    " +
+                    if (plan.ai) modelLabel(false) else "仅手动发送 · ${modelLabel(false)}",
+                    "$history · 世界书 ${plan.books.size} 本 · 预设 ${plan.preset.ifBlank { "无" }}")
+            }
+        }
+        if (plan.ai) Caption("已开启 AI 回复，入房后会自动发送通过校验的气泡。")
+        if (state.status != "未监听") Caption(state.status)
+    }
+    Row(Modifier.fillMaxWidth().padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(9.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Action("取消", Modifier.weight(1f).heightIn(min = 48.dp), click = cancel)
+        Primary("确认并开始监听", Modifier.weight(2.35f), ready && !r.busy) {
+            brain.save(draft, summary != rec.summary)
+            brain.review.value?.takeIf { it.key == r.key }?.let { if (brain.approve(it)) start() }
+        }
     }
 }
 
 @Composable
-private fun PlanEditor(p: ListenPlan, s: Settings, models: Map<String, String>, set: (ListenPlan) -> Unit) {
-    Section("模型与系统提示词") {
+private fun RoleEditor(p: ListenPlan, models: Map<String, String>, set: (ListenPlan) -> Unit) {
+    Section("模型与系统提示词", HugeIcons.AiBrain01) {
+        Toggle("允许 AI 自动回复主账号气泡", p.ai) { set(p.copy(ai = it)) }
+        Caption("开启后，所选内容和气泡将发送给指定模型，校验通过的回复会直接发到房间。")
         Pick("弹幕模型", p.model, models) { set(p.copy(model = it)) }
         Pick("总结模型", p.summaryModel, models) { set(p.copy(summaryModel = it)) }
         Field("一起听系统提示词", p.system) { set(p.copy(system = it)) }
-        TextButton({ set(p.copy(system = DEFAULT_ROOM)) }) { Text("恢复默认") }
+        Action("恢复默认") { set(p.copy(system = DEFAULT_ROOM)) }
     }
-    Section("角色卡、用户设定与记忆") {
+    Section("角色卡与用户设定", HugeIcons.UserCircle) {
         Toggle("用自定义人设覆盖角色卡", p.replaceCard) { set(p.copy(replaceCard = it)) }
         if (!p.replaceCard) listOf("描述","性格","背景","示例").forEach { name ->
             Toggle(name, name in p.card) { set(p.copy(card = p.card.with(name, it))) }
@@ -171,86 +416,97 @@ private fun PlanEditor(p: ListenPlan, s: Settings, models: Map<String, String>, 
         Field("自定义人设或补充", p.extra) { set(p.copy(extra = it)) }
         Pick("用户设定", p.persona, choices("继承","关闭","自定义")) { set(p.copy(persona = it)) }
         if (p.persona == "自定义") Field("用户设定", p.user) { set(p.copy(user = it)) }
-        Toggle("带入已开启的角色私有记忆（不含全局）", p.memory) { set(p.copy(memory = it)) }
     }
-    Section("独立预设与模式注入") {
-        Pick("预设", p.preset, mapOf("" to "无") + s.huadengSettings.tavernPresets.keys.associateWith { it }) { set(p.copy(preset = it)) }
-        s.modeInjections.forEach { mode ->
-            val id = mode.id.toString()
-            Toggle(mode.name, id in p.modes) { set(p.copy(modes = p.modes.with(id, it))) }
+}
+
+@Composable
+private fun PlanEditor(p: ListenPlan, s: Settings, set: (ListenPlan) -> Unit) {
+    GroupTitle("上下文")
+    Group {
+        Section("预设与模式注入", HugeIcons.Layers01, first = true) {
+            Pick("预设", p.preset, mapOf("" to "无") + s.huadengSettings.tavernPresets.keys.associateWith { it }) { set(p.copy(preset = it)) }
+            s.modeInjections.forEach { mode ->
+                val id = mode.id.toString()
+                Toggle(mode.name, id in p.modes) { set(p.copy(modes = p.modes.with(id, it))) }
+            }
+            Field("补充系统注入", p.injection) { set(p.copy(injection = it)) }
         }
-        Field("补充系统注入", p.injection) { set(p.copy(injection = it)) }
-    }
-    Section("世界书 · 按原触发条件") {
-        s.lorebooks.forEach { book ->
-            val id = book.id.toString()
-            Toggle(book.name, id in p.books) { set(p.copy(books = p.books.with(id, it))) }
-            if (id in p.books) Section("筛选条目 · ${book.entries.size}") {
-                book.entries.forEach { entry ->
-                    val key = "$id/${entry.id}"
-                    Toggle(entry.name.ifBlank { "未命名条目" } + if (entry.enabled) "" else "（原书禁用）",
-                        key !in p.excluded) { set(p.copy(excluded = p.excluded.with(key, !it))) }
+        Section("世界书与记忆", HugeIcons.BookOpen02) {
+            Toggle("带入已开启的角色私有记忆（不含全局）", p.memory) { set(p.copy(memory = it)) }
+            Caption("所选条目仍按原触发条件生效。")
+            s.lorebooks.forEach { book ->
+                val id = book.id.toString()
+                Toggle(book.name, id in p.books) { set(p.copy(books = p.books.with(id, it))) }
+                if (id in p.books) Section("筛选条目 · ${book.entries.size}") {
+                    book.entries.forEach { entry ->
+                        val key = "$id/${entry.id}"
+                        Toggle(entry.name.ifBlank { "未命名条目" } + if (entry.enabled) "" else "（原书禁用）",
+                            key !in p.excluded) { set(p.copy(excluded = p.excluded.with(key, !it))) }
+                    }
                 }
             }
         }
-    }
-    Section("主对话、弹幕与歌词范围") {
-        Pick("主对话", p.rpMode, choices("不携带","最近轮次","Token 预算")) { set(p.copy(rpMode = it)) }
-        if (p.rpMode == "最近轮次") NumberField("最近轮次", p.rpRounds, 1..1000) { set(p.copy(rpRounds = it)) }
-        if (p.rpMode == "Token 预算") NumberField("历史 Token", p.rpTokens, 1..500000) { set(p.copy(rpTokens = it)) }
-        NumberField("最近弹幕条数", p.historyCount, 0..1000) { set(p.copy(historyCount = it)) }
-        NumberField("弹幕 Token · 0 按条数", p.historyTokens, 0..100000) { set(p.copy(historyTokens = it)) }
-        NumberField("歌词前行数", p.before, 0..10) { set(p.copy(before = it)) }
-        NumberField("歌词后行数", p.after, 0..10) { set(p.copy(after = it)) }
-        Pick("消息清理", p.regex, choices("关闭","继承","自定义")) { set(p.copy(regex = it)) }
-        if (p.regex == "自定义") {
-            Field("请求正文移除正则", p.strip) { set(p.copy(strip = it)) }
-            Field("输出气泡移除正则", p.outputStrip) { set(p.copy(outputStrip = it)) }
+        Section("对话、弹幕与歌词范围", HugeIcons.Message01) {
+            Pick("主对话", p.rpMode, choices("不携带","最近轮次","Token 预算")) { set(p.copy(rpMode = it)) }
+            if (p.rpMode == "最近轮次") NumberField("最近轮次", p.rpRounds, 1..1000) { set(p.copy(rpRounds = it)) }
+            if (p.rpMode == "Token 预算") NumberField("历史 Token", p.rpTokens, 1..500000) { set(p.copy(rpTokens = it)) }
+            NumberField("最近弹幕条数", p.historyCount, 0..1000) { set(p.copy(historyCount = it)) }
+            NumberField("弹幕 Token · 0 按条数", p.historyTokens, 0..100000) { set(p.copy(historyTokens = it)) }
+            NumberField("歌词前行数", p.before, 0..10) { set(p.copy(before = it)) }
+            NumberField("歌词后行数", p.after, 0..10) { set(p.copy(after = it)) }
+            Pick("消息清理", p.regex, choices("关闭","继承","自定义")) { set(p.copy(regex = it)) }
+            if (p.regex == "自定义") {
+                Field("请求正文移除正则", p.strip) { set(p.copy(strip = it)) }
+                Field("输出气泡移除正则", p.outputStrip) { set(p.copy(outputStrip = it)) }
+            }
+        }
+        Section("剧情总结") {
+            Field("总结系统提示词", p.summarySystem) { set(p.copy(summarySystem = it)) }
+            Action("恢复默认") { set(p.copy(summarySystem = DEFAULT_STORY)) }
+            Field("附加要求", p.instruction) { set(p.copy(instruction = it)) }
+            Pick("输入范围", p.summaryRange, choices("全部有效上下文","最近轮次","自定义楼层")) { set(p.copy(summaryRange = it)) }
+            if (p.summaryRange == "最近轮次") NumberField("最近轮次", p.summaryRounds, 1..5000) { set(p.copy(summaryRounds = it)) }
+            if (p.summaryRange == "自定义楼层") {
+                NumberField("起始楼层", p.from, 1..500000) { set(p.copy(from = it)) }
+                NumberField("结束楼层", p.to, 1..500000) { set(p.copy(to = it)) }
+            }
+            NumberField("最大输出 Token", p.summaryLimit, 1..65536) { set(p.copy(summaryLimit = it)) }
+            Toggle("沿用上次摘要", p.reuse) { set(p.copy(reuse = it)) }
+            Toggle("角色卡", p.summaryCard) { set(p.copy(summaryCard = it)) }
+            Toggle("用户设定", p.summaryPersona) { set(p.copy(summaryPersona = it)) }
+            Toggle("所选世界书", p.summaryWorld) { set(p.copy(summaryWorld = it)) }
+            Toggle("已有滚动摘要", p.rolling) { set(p.copy(rolling = it)) }
+            Toggle("清理思考标签和代码块", p.clean) { set(p.copy(clean = it)) }
         }
     }
-    Section("剧情总结") {
-        Field("总结系统提示词", p.summarySystem) { set(p.copy(summarySystem = it)) }
-        TextButton({ set(p.copy(summarySystem = DEFAULT_STORY)) }) { Text("恢复默认") }
-        Field("附加要求", p.instruction) { set(p.copy(instruction = it)) }
-        Pick("输入范围", p.summaryRange, choices("全部有效上下文","最近轮次","自定义楼层")) { set(p.copy(summaryRange = it)) }
-        if (p.summaryRange == "最近轮次") NumberField("最近轮次", p.summaryRounds, 1..5000) { set(p.copy(summaryRounds = it)) }
-        if (p.summaryRange == "自定义楼层") {
-            NumberField("起始楼层", p.from, 1..500000) { set(p.copy(from = it)) }
-            NumberField("结束楼层", p.to, 1..500000) { set(p.copy(to = it)) }
+    GroupTitle("互动")
+    Group {
+        Section("主动互动与事件提示词", HugeIcons.AiMagic, first = true) {
+            Field("用户气泡", p.reply) { set(p.copy(reply = it)) }
+            Field("操作请求", p.operation) { set(p.copy(operation = it)) }
+            Toggle("首次入房问候", p.greet) { set(p.copy(greet = it)) }
+            if (p.greet) Field("入房", p.entry) { set(p.copy(entry = it)) }
+            Toggle("切歌评价", p.comment) { set(p.copy(comment = it)) }
+            if (p.comment) {
+                NumberField("概率 %", p.chance, 0..100) { set(p.copy(chance = it)) }
+                Field("切歌", p.change) { set(p.copy(change = it)) }
+            }
+            Toggle("随机主动发言", p.timer) { set(p.copy(timer = it)) }
+            if (p.timer) {
+                NumberField("最短间隔（秒）", p.minSeconds, 30..86400) { set(p.copy(minSeconds = it)) }
+                NumberField("最长间隔（秒）", p.maxSeconds, 30..86400) { set(p.copy(maxSeconds = it)) }
+                Toggle("允许模型指定下次唤醒", p.wake) { set(p.copy(wake = it)) }
+                Field("定时发言", p.scheduled) { set(p.copy(scheduled = it)) }
+            }
+            NumberField("主动发言冷却（秒）", p.cooldown, 1..86400) { set(p.copy(cooldown = it)) }
         }
-        NumberField("最大输出 Token", p.summaryLimit, 1..65536) { set(p.copy(summaryLimit = it)) }
-        Toggle("沿用上次摘要", p.reuse) { set(p.copy(reuse = it)) }
-        Toggle("角色卡", p.summaryCard) { set(p.copy(summaryCard = it)) }
-        Toggle("用户设定", p.summaryPersona) { set(p.copy(summaryPersona = it)) }
-        Toggle("所选世界书", p.summaryWorld) { set(p.copy(summaryWorld = it)) }
-        Toggle("已有滚动摘要", p.rolling) { set(p.copy(rolling = it)) }
-        Toggle("清理思考标签和代码块", p.clean) { set(p.copy(clean = it)) }
-    }
-    Section("主动互动与事件提示词") {
-        Field("用户气泡", p.reply) { set(p.copy(reply = it)) }
-        Field("操作请求", p.operation) { set(p.copy(operation = it)) }
-        Toggle("首次入房问候", p.greet) { set(p.copy(greet = it)) }
-        if (p.greet) Field("入房", p.entry) { set(p.copy(entry = it)) }
-        Toggle("切歌评价", p.comment) { set(p.copy(comment = it)) }
-        if (p.comment) {
-            NumberField("概率 %", p.chance, 0..100) { set(p.copy(chance = it)) }
-            Field("切歌", p.change) { set(p.copy(change = it)) }
+        Section("输出约束与节奏", HugeIcons.Settings03) {
+            Field("文风和格式要求", p.style) { set(p.copy(style = it)) }
+            NumberField("每条最多字数", p.length, 1..200) { set(p.copy(length = it)) }
+            NumberField("每次最多气泡数", p.count, 1..10) { set(p.copy(count = it)) }
+            NumberField("连续消息合并（毫秒）", p.delayMs, 100..15000) { set(p.copy(delayMs = it)) }
+            NumberField("气泡间隔（毫秒）", p.gapMs, 500..30000) { set(p.copy(gapMs = it)) }
+            Toggle("允许保持沉默", p.silent) { set(p.copy(silent = it)) }
         }
-        Toggle("随机主动发言", p.timer) { set(p.copy(timer = it)) }
-        if (p.timer) {
-            NumberField("最短间隔（秒）", p.minSeconds, 30..86400) { set(p.copy(minSeconds = it)) }
-            NumberField("最长间隔（秒）", p.maxSeconds, 30..86400) { set(p.copy(maxSeconds = it)) }
-            Toggle("允许模型指定下次唤醒", p.wake) { set(p.copy(wake = it)) }
-            Field("定时发言", p.scheduled) { set(p.copy(scheduled = it)) }
-        }
-        NumberField("主动发言冷却（秒）", p.cooldown, 1..86400) { set(p.copy(cooldown = it)) }
-    }
-    Section("输出约束与节奏") {
-        Field("文风和格式要求", p.style) { set(p.copy(style = it)) }
-        NumberField("每条最多字数", p.length, 1..200) { set(p.copy(length = it)) }
-        NumberField("每次最多气泡数", p.count, 1..10) { set(p.copy(count = it)) }
-        NumberField("连续消息合并（毫秒）", p.delayMs, 100..15000) { set(p.copy(delayMs = it)) }
-        NumberField("气泡间隔（毫秒）", p.gapMs, 500..30000) { set(p.copy(gapMs = it)) }
-        Toggle("允许保持沉默", p.silent) { set(p.copy(silent = it)) }
     }
 }

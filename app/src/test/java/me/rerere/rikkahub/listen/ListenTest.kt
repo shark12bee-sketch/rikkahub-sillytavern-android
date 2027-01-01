@@ -256,4 +256,32 @@ class ListenTest {
         assertTrue(summary.contains("RP_RECENT"))
         assertEquals(original,chat.currentMessages.last().plain())
     }
+
+    @Test fun preparationErrorsAreActionableAndNeverEchoTheResponse() {
+        val sample = "private-user-text-123"
+        val failures = listOf(
+            Exception("context_length_exceeded $sample") to "上下文限制",
+            java.net.SocketTimeoutException(sample) to "超时",
+            Exception("wrapper", java.net.UnknownHostException(sample)) to "地址",
+            Exception("HTTP 403 $sample") to "授权",
+            Exception("Failed to get response: 429 $sample") to "限流",
+            Exception("HTTP 502 $sample") to "502",
+            Exception(sample) to "模型调用"
+        )
+        failures.forEach { (failure, expected) ->
+            val message = summaryFailure(failure, modelStage = true)
+            assertTrue(message.contains(expected))
+            assertFalse(message.contains(sample))
+        }
+        assertTrue(summaryFailure(Exception(sample)).contains("尚未调用模型"))
+        assertEquals("模型不可用", summaryFailure(ListenError("模型不可用")))
+    }
+
+    @Test fun mainAccountMustDifferFromCompanionAndBeCanonical() {
+        assertTrue("456".validPeer("123"))
+        listOf("", "123", "0", "0012", "+42", "a1", "99999999999999999999").forEach {
+            assertFalse(it.validPeer("123"))
+        }
+        assertFalse("456".validPeer(null))
+    }
 }

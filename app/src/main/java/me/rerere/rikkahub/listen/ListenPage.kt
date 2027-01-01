@@ -20,6 +20,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -33,6 +35,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import me.rerere.hugeicons.HugeIcons
+import me.rerere.hugeicons.stroke.Cancel01
 import me.rerere.hugeicons.stroke.ArrowLeft01
 import me.rerere.hugeicons.stroke.MoreVertical
 import me.rerere.hugeicons.stroke.MusicNote03
@@ -43,7 +46,7 @@ import org.koin.compose.koinInject
 
 private fun clock(t: Long) = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date(t))
 private fun duration(ms: Long?) = if (ms == null) "--:--" else "%d:%02d".format(ms / 60000, ms / 1000 % 60)
-private enum class Panel(val title: String) { Home("网易云一起听"), Review("准备与检阅"), Context("提示词与上下文"), Settings("陪听设置"), Logs("连接详情") }
+private enum class Panel(val title: String) { Home("一起听"), Context("一起听设置"), Settings("陪听账号"), Logs("连接详情") }
 
 @Composable
 internal fun ListenPage(conversation: String, assistant: String, close: () -> Unit) {
@@ -71,17 +74,35 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
     }
     LaunchedEffect(session) { session.restore() }
     DisposableEffect(session) { onDispose { session.cancelScan() } }
-    val back: () -> Unit = { if (panel == Panel.Home) close() else panel = if (panel == Panel.Context) Panel.Review else Panel.Home }
+    val back: () -> Unit = {
+        if (panel == Panel.Home) close() else {
+            session.cancelScan()
+            panel = Panel.Home
+        }
+    }
     Dialog(onDismissRequest = back, properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+        val colors = MaterialTheme.colorScheme
+        val reviewing = owner == null && (panel == Panel.Home || panel == Panel.Context)
+        val background = if (reviewing) lerp(colors.surface, Color(0xff499de6),
+            if (colors.surface.luminance() > .5f) .09f else .05f) else colors.surface
         Scaffold(
+            containerColor = background,
             modifier = Modifier.fillMaxSize().imePadding(),
             topBar = {
                 TopAppBar(
-                    title = { Text(panel.title) },
-                    navigationIcon = { IconButton(onClick = back) { Icon(HugeIcons.ArrowLeft01, "返回") } },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = background),
+                    title = { Text(panel.title, style = MaterialTheme.typography.titleLarge) },
+                    navigationIcon = { IconButton(onClick = back) { Icon(if (panel == Panel.Context) HugeIcons.Cancel01 else HugeIcons.ArrowLeft01, "返回") } },
                     actions = {
                         if (mine && panel == Panel.Home) {
-                            IconButton(onClick = { panel = Panel.Settings }) { Icon(HugeIcons.Settings02, "设置") }
+                            if (owner == null && review?.key == key) {
+                                TextButton({ panel = Panel.Context }, enabled = review?.busy != true,
+                                    colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurface)) {
+                                    Icon(HugeIcons.Settings02, null, Modifier.size(21.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("设置")
+                                }
+                            } else IconButton({ panel = Panel.Settings }) { Icon(HugeIcons.Settings02, "账号设置") }
                             Box {
                                 IconButton(onClick = { more = true }) { Icon(HugeIcons.MoreVertical, "更多操作") }
                                 DropdownMenu(expanded = more, onDismissRequest = { more = false }) {
@@ -110,14 +131,13 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                     panel == Panel.Logs -> Diagnostics(state, session)
                     panel == Panel.Settings -> AccountSettings(state, session)
                     target != null && owner != null -> RoomView(state, target, owner, session)
-                    panel == Panel.Review || panel == Panel.Context -> {
+                    owner == null && (state.account != null || panel == Panel.Context || review?.pending == true) -> {
                         val r = review
                         if (r == null || r.key != key) {
                             Text("无法读取当前对话，或其他对话正在准备。")
                             TextButton({ session.brain.open(key) }) { Text("重新读取") }
-                        } else Preparation(session.brain, r, state, panel == Panel.Context,
-                            configure = { panel = Panel.Context }, back = back,
-                            cancel = { session.brain.cancel(); panel = Panel.Home }) {
+                        } else Preparation(session, r, state, panel == Panel.Context, back = back,
+                            cancel = { session.brain.cancel(); close() }) {
                             panel = Panel.Home
                             if (Build.VERSION.SDK_INT >= 33 &&
                                 context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -125,13 +145,7 @@ internal fun ListenPage(conversation: String, assistant: String, close: () -> Un
                             else session.start(conversation, assistant)
                         }
                     }
-                    else -> {
-                        if (owner == null && (state.account == null || review?.pending == true))
-                            TextButton({ session.brain.open(key); panel = Panel.Review }) {
-                                Text(review?.takeIf { it.key == key }?.status?.ifEmpty { null } ?: "准备与检阅 · 提示词设置")
-                            }
-                        Lobby(state, session, denied) { session.brain.open(key); panel = Panel.Review }
-                    }
+                    else -> Lobby(state, session, denied)
                 }
             }
         }
@@ -165,12 +179,14 @@ private fun AccountCard(s: ListenState) {
 }
 
 @Composable
-private fun Login(s: ListenState, session: ListenSession) {
+internal fun Login(s: ListenState, session: ListenSession, secondary: Boolean = false) {
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
         s.qr?.let {
             QRCode(value = it, modifier = Modifier.size(220.dp), color = Color.Black, backgroundColor = Color.White)
             TextButton(onClick = session::cancelScan) { Text("取消扫码") }
-        } ?: Button(onClick = session::login, enabled = !s.busy, modifier = Modifier.fillMaxWidth()) {
+        } ?: if (secondary) FilledTonalButton(onClick = session::login, enabled = !s.busy, modifier = Modifier.fillMaxWidth()) {
+            Text(if (s.account == null) "扫码登录" else "重新扫码登录")
+        } else Button(onClick = session::login, enabled = !s.busy, modifier = Modifier.fillMaxWidth()) {
             Text(if (s.account == null) "扫码登录" else "重新扫码登录")
         }
         if (!s.busy && s.account == null && s.accountStatus != "未登录")
@@ -192,31 +208,14 @@ private fun AccountSettings(s: ListenState, session: ListenSession) {
 }
 
 @Composable
-private fun Lobby(s: ListenState, session: ListenSession, denied: Boolean, start: () -> Unit) {
-    val active = s.binding != null
-    val valid = (s.peer.toLongOrNull() ?: 0) > 0 && s.peer != s.account?.uid && !s.peer.startsWith('0')
+private fun Lobby(s: ListenState, session: ListenSession, denied: Boolean) {
     Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         AccountCard(s)
         if (s.account == null) {
             Login(s, session)
             return@Column
         }
-        if (!active) {
-            CardGroup {
-                formItem {
-                    OutlinedTextField(s.peer, session::setPeer, enabled = !s.busy, modifier = Modifier.fillMaxWidth(),
-                        singleLine = true, label = { Text("主账号 UID") }, isError = s.peer.isNotEmpty() && !valid,
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Number))
-                }
-                item(supportingContent = { Text("仅限上方指定的主账号") },
-                    trailingContent = { Switch(s.autoAccept, session::autoAccept, enabled = valid && !s.busy) }) {
-                    Text("自动接受邀请")
-                }
-            }
-            if (s.status != "未监听") Text(s.status, style = MaterialTheme.typography.bodyMedium)
-            Button(start, Modifier.fillMaxWidth(), enabled = valid && !s.busy) { Text("准备一起听") }
-        } else {
+        if (s.binding != null) {
             Text(s.status, style = MaterialTheme.typography.titleMedium)
             Text("UID ${s.peer} · " + if (s.autoAccept) "自动接受" else "手动确认")
             if (denied) Text("通知未授权，可在此页停止监听。")

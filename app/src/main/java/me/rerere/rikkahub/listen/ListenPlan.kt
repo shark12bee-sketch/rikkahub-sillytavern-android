@@ -113,3 +113,35 @@ internal fun Answer.select(kind: Trigger, skipped: Long) = when {
     skipped == 1L -> previous
     else -> emptyList()
 }
+
+// Provider bodies may include prompts, account details and credentials. Only emit fixed labels.
+internal fun summaryFailure(e: Exception, modelStage: Boolean = false): String {
+    if (e is ListenError) return e.reason
+    if (!modelStage) return if (e is java.util.regex.PatternSyntaxException)
+        "正则配置无效，请检查消息清理规则" else "无法组装上下文，请检查历史范围、世界书和预设。尚未调用模型。"
+    val causes = generateSequence<Throwable>(e) { it.cause }.take(6).toList()
+    val hint = causes.joinToString(" ") { it.message.orEmpty().take(1024) }.lowercase()
+    val code = Regex("""(?i)^(?:http|failed to get response:)\s+([45]\d\d)\b""")
+    val status = causes.firstNotNullOfOrNull { code.find(it.message.orEmpty())?.groupValues?.get(1) }
+    fun has(vararg terms: String) = terms.any { it in hint }
+    return when {
+        causes.any { it is kotlinx.coroutines.TimeoutCancellationException || it is java.net.SocketTimeoutException } ->
+            "模型请求超时，请检查网络或缩短总结范围"
+        causes.any { it is java.net.UnknownHostException || it is java.net.ConnectException } ->
+            "无法连接供应商，请检查地址和网络"
+        causes.any { it is javax.net.ssl.SSLException } -> "安全连接失败，请检查供应商地址和证书"
+        has("context_length", "context window", "maximum context", "too many tokens", "input token count", "上下文过长", "超出上下文") ->
+            "输入超过模型上下文限制，请把总结范围改为最近几轮"
+        status in listOf("401","403") || has("unauthorized", "invalid_api_key", "incorrect api key", "permission denied", "401 unauthorized", "403 forbidden") ->
+            "供应商拒绝授权，请检查密钥和模型访问权限"
+        has("model_not_found", "model not found", "model does not exist", "模型不存在") ->
+            "供应商找不到该模型，请重新选择总结模型"
+        has("insufficient_quota", "insufficient balance", "余额不足") -> "供应商额度不足，请检查账户余额"
+        status == "429" || has("rate limit", "too many requests", "rate_limit", "限流") -> "供应商限流，请稍后重试"
+        status != null -> "供应商返回 HTTP $status，请核对总结模型和接口参数"
+        causes.any { it is kotlinx.serialization.SerializationException } -> "无法解析模型响应，请检查接口格式"
+        causes.any { it is java.io.IOException } -> "模型请求连接异常，请检查网络或反代"
+        causes.any { it is me.rerere.ai.util.HttpException } -> "供应商返回错误，请核对总结模型和接口参数"
+        else -> "模型调用未完成，请检查供应商连接，或换一个总结模型重试"
+    }
+}
